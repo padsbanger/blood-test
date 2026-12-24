@@ -1,0 +1,70 @@
+namespace pong
+
+test "arrow and WASD keys move the player paddle" {
+    let s = Game {}
+    let w = ui.Scene.open<Msg>(64u64, WINDOW_W, WINDOW_H)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_game)
+    let before: f32 = s.player_y
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Down }, draw_game, on_game)
+    assert s.player_y > before
+    let moved: f32 = s.player_y
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 'w' } }, draw_game, on_game)
+    assert s.player_y < moved
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Up }, draw_game, on_game)
+    assert s.player_y < moved
+}
+
+test "space starts and pauses through the scene bindings" {
+    let s = Game {}
+    let w = ui.Scene.open<Msg>(64u64, WINDOW_W, WINDOW_H)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_game)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Space }, draw_game, on_game)
+    assert s.running && s.tick_pending
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Space }, draw_game, on_game)
+    assert !s.running
+}
+
+test "toggle and tick schedule the next frame and move the ball" {
+    let s = Game {}
+    let out = on_game(mut s, .Toggle, ui.Cmds.new<Msg>())
+    assert s.running && s.tick_pending
+    assert ui.Cmds.len(out) == 1u64
+    let x0: f32 = s.ball_x
+    let out2 = on_game(mut s, .Tick, ui.Cmds.new<Msg>())
+    assert s.ball_x != x0
+    assert s.tick_pending
+    assert ui.Cmds.len(out2) == 1u64
+}
+
+test "top wall reflects a rising ball" {
+    let s = Game { ball_x: 400.0, ball_y: 5.0, ball_vx: 0.0, ball_vy: -300.0 }
+    step_game(mut s)
+    assert s.ball_y == BALL_R
+    assert s.ball_vy > 0.0
+}
+
+test "player paddle reflects the ball" {
+    let s = Game { ball_x: 50.0, ball_y: 250.0, ball_vx: -340.0, ball_vy: 0.0, player_y: 250.0 }
+    step_game(mut s)
+    assert s.ball_vx > 0.0
+    assert s.ball_x > PADDLE_L_X + PADDLE_W
+}
+
+test "missed ball scores for the AI and recenters" {
+    let s = Game { ball_x: -20.0, ball_vx: -340.0 }
+    step_game(mut s)
+    assert s.ai_score == 1u64
+    assert s.ball_x == BOARD_W / 2.0 && s.ball_y == BOARD_H / 2.0
+    assert s.ball_vx < 0.0
+}
+
+test "reaching the win score ends the match" {
+    let s = Game { player_score: WIN_SCORE - 1u64, ball_x: 815.0, ball_y: 250.0, ball_vx: 340.0 }
+    step_game(mut s)
+    assert s.player_score == WIN_SCORE
+    assert s.game_over && !s.running
+}

@@ -1,0 +1,334 @@
+namespace pong
+
+const BOARD_W: f32 = 800.0
+const BOARD_H: f32 = 500.0
+const WINDOW_W: f32 = 848.0
+const WINDOW_H: f32 = 632.0
+
+const PADDLE_W: f32 = 14.0
+const PADDLE_H: f32 = 92.0
+const PADDLE_L_X: f32 = 28.0
+const PADDLE_R_X: f32 = 758.0
+const PADDLE_TOP: f32 = 46.0
+const PADDLE_BOTTOM: f32 = 454.0
+const PADDLE_STEP: f32 = 24.0
+const AI_SPEED: f32 = 250.0
+
+const BALL_R: f32 = 9.0
+const BALL_MIN_SPEED: f32 = 340.0
+const BALL_MAX_SPEED: f32 = 640.0
+const BALL_MAX_VY: f32 = 450.0
+const WIN_SCORE: u64 = 7u64
+
+const CIRCLE_N: u64 = 16u64
+const CIRCLE_X: [f32; 16] = [
+    1.0, 0.92388, 0.70711, 0.38268, 0.0, -0.38268, -0.70711, -0.92388,
+    -1.0, -0.92388, -0.70711, -0.38268, 0.0, 0.38268, 0.70711, 0.92388,
+]
+const CIRCLE_Y: [f32; 16] = [
+    0.0, 0.38268, 0.70711, 0.92388, 1.0, 0.92388, 0.70711, 0.38268,
+    0.0, -0.38268, -0.70711, -0.92388, -1.0, -0.92388, -0.70711, -0.38268,
+]
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Up
+    Down
+    Toggle
+    Reset
+    Tick
+}
+
+@derive(Copy)
+pub struct Game {
+    pub player_y: f32 = 250.0
+    pub ai_y: f32 = 250.0
+    pub ball_x: f32 = 400.0
+    pub ball_y: f32 = 250.0
+    pub ball_vx: f32 = -340.0
+    pub ball_vy: f32 = 140.0
+    pub player_score: u64 = 0u64
+    pub ai_score: u64 = 0u64
+    pub running: bool = false
+    pub game_over: bool = false
+    pub tick_pending: bool = false
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn move_player(mut s: Game, delta: f32) {
+    s.player_y = clamp_f32(s.player_y + delta, PADDLE_TOP, PADDLE_BOTTOM)
+}
+
+priv fn serve(mut s: Game, dir: f32) {
+    s.ball_x = BOARD_W / 2.0
+    s.ball_y = BOARD_H / 2.0
+    s.ball_vx = dir * BALL_MIN_SPEED
+    let alt: f32 = if (s.player_score + s.ai_score) % 2u64 == 0u64 { 1.0 } else { -1.0 }
+    s.ball_vy = 140.0 * alt
+}
+
+priv fn reset_match(mut s: Game) {
+    s.player_y = 250.0
+    s.ai_y = 250.0
+    s.player_score = 0u64
+    s.ai_score = 0u64
+    s.game_over = false
+    serve(mut s, -1.0)
+}
+
+priv fn check_win(mut s: Game) {
+    if s.player_score >= WIN_SCORE || s.ai_score >= WIN_SCORE {
+        s.game_over = true
+        s.running = false
+    }
+}
+
+priv fn step_game(mut s: Game) {
+    let dt: f32 = 1.0 / 60.0
+
+    // AI follows the ball with a small dead zone and a capped speed.
+    let diff: f32 = s.ball_y - s.ai_y
+    if diff > 8.0 {
+        s.ai_y = clamp_f32(s.ai_y + AI_SPEED * dt, PADDLE_TOP, PADDLE_BOTTOM)
+    } else if diff < -8.0 {
+        s.ai_y = clamp_f32(s.ai_y - AI_SPEED * dt, PADDLE_TOP, PADDLE_BOTTOM)
+    }
+
+    s.ball_x += s.ball_vx * dt
+    s.ball_y += s.ball_vy * dt
+
+    // Top and bottom walls.
+    if s.ball_y - BALL_R <= 0.0 && s.ball_vy < 0.0 {
+        s.ball_y = BALL_R
+        s.ball_vy = 0.0 - s.ball_vy
+    } else if s.ball_y + BALL_R >= BOARD_H && s.ball_vy > 0.0 {
+        s.ball_y = BOARD_H - BALL_R
+        s.ball_vy = 0.0 - s.ball_vy
+    }
+
+    // Left paddle (player).
+    let player_top: f32 = s.player_y - PADDLE_H / 2.0
+    let player_bottom: f32 = s.player_y + PADDLE_H / 2.0
+    if s.ball_vx < 0.0
+        && s.ball_x - BALL_R <= PADDLE_L_X + PADDLE_W
+        && s.ball_x + BALL_R >= PADDLE_L_X
+        && s.ball_y + BALL_R >= player_top
+        && s.ball_y - BALL_R <= player_bottom {
+        s.ball_x = PADDLE_L_X + PADDLE_W + BALL_R
+        let offset: f32 = clamp_f32((s.ball_y - s.player_y) / (PADDLE_H / 2.0), -1.0, 1.0)
+        let speed: f32 = clamp_f32(abs_f32(s.ball_vx) * 1.05, BALL_MIN_SPEED, BALL_MAX_SPEED)
+        s.ball_vx = speed
+        s.ball_vy = clamp_f32(s.ball_vy + offset * 170.0, 0.0 - BALL_MAX_VY, BALL_MAX_VY)
+        if abs_f32(s.ball_vy) < 45.0 {
+            s.ball_vy = if offset >= 0.0 { 45.0 } else { -45.0 }
+        }
+    }
+
+    // Right paddle (AI).
+    let ai_top: f32 = s.ai_y - PADDLE_H / 2.0
+    let ai_bottom: f32 = s.ai_y + PADDLE_H / 2.0
+    if s.ball_vx > 0.0
+        && s.ball_x + BALL_R >= PADDLE_R_X
+        && s.ball_x - BALL_R <= PADDLE_R_X + PADDLE_W
+        && s.ball_y + BALL_R >= ai_top
+        && s.ball_y - BALL_R <= ai_bottom {
+        s.ball_x = PADDLE_R_X - BALL_R
+        let offset: f32 = clamp_f32((s.ball_y - s.ai_y) / (PADDLE_H / 2.0), -1.0, 1.0)
+        let speed: f32 = clamp_f32(abs_f32(s.ball_vx) * 1.05, BALL_MIN_SPEED, BALL_MAX_SPEED)
+        s.ball_vx = 0.0 - speed
+        s.ball_vy = clamp_f32(s.ball_vy + offset * 170.0, 0.0 - BALL_MAX_VY, BALL_MAX_VY)
+        if abs_f32(s.ball_vy) < 45.0 {
+            s.ball_vy = if offset >= 0.0 { 45.0 } else { -45.0 }
+        }
+    }
+
+    // Score when the ball leaves either side; serve toward the side that conceded.
+    if s.ball_x + BALL_R < 0.0 {
+        s.ai_score += 1u64
+        check_win(mut s)
+        if !s.game_over {
+            serve(mut s, -1.0)
+        }
+    } else if s.ball_x - BALL_R > BOARD_W {
+        s.player_score += 1u64
+        check_win(mut s)
+        if !s.game_over {
+            serve(mut s, 1.0)
+        }
+    }
+}
+
+priv fn status_text(s: Game) -> str {
+    if s.game_over {
+        if s.player_score > s.ai_score {
+            "You win! Press Space to play again."
+        } else {
+            "AI wins. Press Space to play again."
+        }
+    } else if !s.running {
+        if s.player_score == 0u64 && s.ai_score == 0u64 {
+            "Press Space to start. Up/Down or W/S moves your paddle."
+        } else {
+            "Paused. Space resumes, R restarts."
+        }
+    } else {
+        "Up/Down or W/S moves. Space pauses. R restarts."
+    }
+}
+
+priv fn fill_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let a = ui.canvas.Pt.new(x, y)
+    let b = ui.canvas.Pt.new(x + w, y)
+    let p = ui.canvas.Pt.new(x + w, y + h)
+    let d = ui.canvas.Pt.new(x, y + h)
+    c.tri_solid(a, b, p, ink, 0u32)
+    c.tri_solid(a, p, d, ink, 0u32)
+}
+
+priv fn fill_circle(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, ink: ui.Color) {
+    let center = ui.canvas.Pt.new(cx, cy)
+    for i in 0..CIRCLE_N {
+        let j: u64 = (i + 1u64) % CIRCLE_N
+        let a = ui.canvas.Pt.new(cx + CIRCLE_X[i] * r, cy + CIRCLE_Y[i] * r)
+        let b = ui.canvas.Pt.new(cx + CIRCLE_X[j] * r, cy + CIRCLE_Y[j] * r)
+        c.tri_solid(center, a, b, ink, 0u32)
+    }
+}
+
+priv fn paint_game(s: Game, mut c: ui.canvas.Ctx) {
+    let bg = ui.Color.srgb(10u8, 14u8, 26u8, 1.0)
+    let line = ui.Color.srgb(38u8, 54u8, 82u8, 1.0)
+    let player_ink = ui.Color.srgb(90u8, 200u8, 255u8, 1.0)
+    let ai_ink = ui.Color.srgb(255u8, 120u8, 170u8, 1.0)
+    let ball_ink = ui.Color.srgb(250u8, 246u8, 230u8, 1.0)
+
+    fill_rect(mut c, 0.0, 0.0, BOARD_W, BOARD_H, bg)
+
+    // Center dashed net and a faint center circle.
+    let dash_h: f32 = 14.0
+    let gap: f32 = 14.0
+    let y: f32 = 10.0
+    while y < BOARD_H - dash_h {
+        fill_rect(mut c, BOARD_W / 2.0 - 1.5, y, 3.0, dash_h, line)
+        y += dash_h + gap
+    }
+    let net_style = ui.canvas.StrokeStyle { width: 2.0, ink: line }
+    c.arc(ui.canvas.Pt.new(BOARD_W / 2.0, BOARD_H / 2.0), 46.0, 0.0, 6.2831855, net_style)
+
+    // Court borders.
+    fill_rect(mut c, 0.0, 0.0, BOARD_W, 3.0, line)
+    fill_rect(mut c, 0.0, BOARD_H - 3.0, BOARD_W, 3.0, line)
+
+    // Paddles.
+    fill_rect(mut c, PADDLE_L_X, s.player_y - PADDLE_H / 2.0, PADDLE_W, PADDLE_H, player_ink)
+    fill_rect(mut c, PADDLE_R_X, s.ai_y - PADDLE_H / 2.0, PADDLE_W, PADDLE_H, ai_ink)
+
+    // Ball.
+    fill_circle(mut c, s.ball_x, s.ball_y, BALL_R, ball_ink)
+}
+
+priv fn draw_game(s: Game, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(8u8, 10u8, 20u8, 1.0))
+        pad: ui.Insets.all(24.0)
+    })
+    let title = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(90u8, 200u8, 255u8, 1.0))
+        font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD)
+    })
+    let score = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(245u8, 245u8, 250u8, 1.0))
+        font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD)
+    })
+    let hint = v.style(ui.Style { color: .Some(ui.Color.srgb(150u8, 165u8, 190u8, 1.0)) })
+    let board = v.style(ui.Style {
+        radius: 10.0
+        corners: .Squircle
+        bg: .Some(ui.Color.srgb(10u8, 14u8, 26u8, 1.0))
+        clip_children: true
+    })
+
+    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
+        v.key(ui.KeyIn.Up, ui.Mods {}, Msg.Up)
+        v.key(ui.KeyIn.Down, ui.Mods {}, Msg.Down)
+        v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods {}, Msg.Up)
+        v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods {}, Msg.Down)
+        v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Toggle)
+        v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods {}, Msg.Toggle)
+        v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, Msg.Reset)
+        v.row("hud", ui.Box { align: .Center }) { mut v =>
+            v.text("title", "BLOOD PONG", title)
+            v.space()
+            v.text("score", "${s.player_score}  :  ${s.ai_score}", score)
+        }
+        v.canvas_styled("board", ui.Size { w: BOARD_W, h: BOARD_H }, board) { mut c, _ =>
+            paint_game(s, mut c)
+        }
+        v.text("hint", status_text(s), hint)
+    }
+}
+
+priv fn on_game(mut s: Game, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Up => move_player(mut s, 0.0 - PADDLE_STEP)
+        .Down => move_player(mut s, PADDLE_STEP)
+        .Toggle => {
+            if s.game_over {
+                reset_match(mut s)
+                s.running = true
+                if !s.tick_pending {
+                    cmds.after(std.time.millis(16), Msg.Tick)
+                    s.tick_pending = true
+                }
+            } else if s.running {
+                s.running = false
+            } else {
+                s.running = true
+                if !s.tick_pending {
+                    cmds.after(std.time.millis(16), Msg.Tick)
+                    s.tick_pending = true
+                }
+            }
+        }
+        .Reset => {
+            reset_match(mut s)
+            s.running = true
+            if !s.tick_pending {
+                cmds.after(std.time.millis(16), Msg.Tick)
+                s.tick_pending = true
+            }
+        }
+        .Tick => {
+            s.tick_pending = false
+            if s.running && !s.game_over {
+                step_game(mut s)
+                if s.game_over {
+                    s.running = false
+                } else {
+                    cmds.after(std.time.millis(16), Msg.Tick)
+                    s.tick_pending = true
+                }
+            }
+        }
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.run("Blood Pong", WINDOW_W, WINDOW_H, Game {}, draw_game, on_game)
+    }
+}
