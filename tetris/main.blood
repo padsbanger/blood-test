@@ -1,0 +1,1066 @@
+namespace tetris
+
+const COLS: u64 = 10u64
+const ROWS: u64 = 20u64
+const COLS_I: i64 = 10i64
+const ROWS_I: i64 = 20i64
+const CELLS: u64 = 200u64
+
+const CELL: f32 = 28.0
+const BOARD_PX_W: f32 = 280.0
+const BOARD_PX_H: f32 = 560.0
+const NEXT_PX_W: f32 = 120.0
+const NEXT_PX_H: f32 = 96.0
+
+const WINDOW_W: f32 = 620.0
+const WINDOW_H: f32 = 744.0
+
+// 4x4 bitmask per (kind, rotation); index = kind * 4 + rot.
+// Kinds: 1=I, 2=O, 3=T, 4=S, 5=Z, 6=J, 7=L.
+const SHAPES: [u16; 32] = [
+    0x0000u16, 0x0000u16, 0x0000u16, 0x0000u16,
+    0x00f0u16, 0x4444u16, 0x0f00u16, 0x2222u16,
+    0x0066u16, 0x0066u16, 0x0066u16, 0x0066u16,
+    0x0072u16, 0x04c4u16, 0x4e00u16, 0x2320u16,
+    0x0036u16, 0x08c4u16, 0x6c00u16, 0x2310u16,
+    0x0063u16, 0x04c8u16, 0xc600u16, 0x1320u16,
+    0x0071u16, 0x044cu16, 0x8e00u16, 0x3220u16,
+    0x0074u16, 0x0c44u16, 0x2e00u16, 0x2230u16,
+]
+
+@derive(Copy, Eq)
+pub enum Phase {
+    Ready
+    Playing
+    Paused
+    Over
+}
+
+const SPLAT_CAP: u64 = 220u64
+const SPLAT_GRAVITY: f32 = 900.0
+
+@derive(Copy)
+pub struct Splat {
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+    pub len: f32
+    pub width: f32
+    pub life: u64
+    pub ttl: u64
+    pub kind: u8
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Left
+    Right
+    SoftDrop
+    RotateCW
+    RotateCCW
+    HardDrop
+    Primary
+    Start
+    Pause
+    Restart
+    Tick { seq: u64 }
+    Anim
+}
+
+pub struct Game {
+    pub board: Vec<u8>
+    pub phase: Phase = .Ready
+    pub kind: u8 = 0u8
+    pub rot: u8 = 0u8
+    pub px: i64 = 3i64
+    pub py: i64 = 0i64
+    pub next_kind: u8 = 1u8
+    pub score: u64 = 0u64
+    pub lines: u64 = 0u64
+    pub level: u64 = 1u64
+    pub rng: u64 = 0x2545f4914f6cdd1du64
+    pub bag: [u8; 7] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    pub bag_pos: u64 = 7u64
+    pub tick_pending: bool = false
+    pub tick_seq: u64 = 0u64
+    pub anim: u64 = 0u64
+    pub anim_pending: bool = false
+    pub flash: u64 = 0u64
+    pub splats: Vec<Splat> = []
+    pub fx_rng: u64 = 0x9e3779b97f4a7c15u64
+}
+
+priv fn empty_board() -> Vec<u8> {
+    let b: Vec<u8> = []
+    for _i in 0..CELLS {
+        b.push(0u8)
+    }
+    b
+}
+
+priv fn next_rng(mut s: Game) -> u64 {
+    let x: u64 = s.rng
+    x ^= x << 13u64
+    x ^= x >> 7u64
+    x ^= x << 17u64
+    s.rng = x
+    x
+}
+
+priv fn pull_kind(mut s: Game) -> u8 {
+    if s.bag_pos >= 7u64 {
+        let i: u64 = 6u64
+        while i > 0u64 {
+            let j: u64 = next_rng(mut s) % (i + 1u64)
+            let tmp: u8 = s.bag[i]
+            s.bag[i] = s.bag[j]
+            s.bag[j] = tmp
+            i -= 1u64
+        }
+        s.bag_pos = 0u64
+    }
+    let k: u8 = s.bag[s.bag_pos]
+    s.bag_pos += 1u64
+    k
+}
+
+pub fn new_game() -> Game {
+    let s = Game { board: empty_board() }
+    s.next_kind = pull_kind(mut s)
+    s
+}
+
+priv fn mask_for(kind: u8, rot: u8) -> u16 {
+    if kind == 2u8 {
+        return 0x0066u16
+    }
+    SHAPES[kind.to_u64() * 4u64 + rot.to_u64()]
+}
+
+priv fn can_place(s: Game, kind: u8, rot: u8, x: i64, y: i64) -> bool {
+    let m: u16 = mask_for(kind, rot)
+    for cy in 0..4u64 {
+        for cx in 0..4u64 {
+            let shift: u16 = (cy * 4u64 + cx).to_u16()
+            if (m & (1u16 << shift)) == 0u16 {
+                continue
+            }
+            let bx: i64 = x + cx.to_i64()
+            let by: i64 = y + cy.to_i64()
+            if bx < 0i64 || bx >= COLS_I || by < 0i64 || by >= ROWS_I {
+                return false
+            }
+            if s.board[by.to_u64() * COLS + bx.to_u64()] != 0u8 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn try_move(mut s: Game, dx: i64, dy: i64) -> bool {
+    if s.phase != .Playing {
+        return false
+    }
+    let nx: i64 = s.px + dx
+    let ny: i64 = s.py + dy
+    let kind: u8 = s.kind
+    let rot: u8 = s.rot
+    if can_place(s, kind, rot, nx, ny) {
+        s.px = nx
+        s.py = ny
+        return true
+    }
+    false
+}
+
+priv fn rotate_piece(mut s: Game, dir: i64) {
+    if s.phase != .Playing {
+        return
+    }
+    let nr: u8 = if dir > 0i64 { (s.rot + 1u8) % 4u8 } else { (s.rot + 3u8) % 4u8 }
+    let kicks: [i64; 5] = [0i64, -1i64, 1i64, -2i64, 2i64]
+    let kind: u8 = s.kind
+    for kx in kicks {
+        if can_place(s, kind, nr, s.px + kx, s.py) {
+            s.rot = nr
+            s.px += kx
+            return
+        }
+    }
+}
+
+priv fn line_score(n: u64) -> u64 {
+    if n >= 4u64 {
+        800u64
+    } else if n == 3u64 {
+        500u64
+    } else if n == 2u64 {
+        300u64
+    } else if n == 1u64 {
+        100u64
+    } else {
+        0u64
+    }
+}
+
+priv fn clear_lines(mut s: Game) {
+    let cleared: u64 = 0u64
+    let y: i64 = ROWS_I - 1i64
+    while y >= 0i64 {
+        let full: bool = for x in 0..COLS {
+            if s.board[y.to_u64() * COLS + x] == 0u8 {
+                break false
+            }
+        } else {
+            true
+        }
+        if full {
+            cleared += 1u64
+            let yy: i64 = y
+            while yy > 0i64 {
+                let dst: u64 = yy.to_u64() * COLS
+                let src: u64 = (yy - 1i64).to_u64() * COLS
+                for x in 0..COLS {
+                    s.board[dst + x] = s.board[src + x]
+                }
+                yy -= 1i64
+            }
+            for x in 0..COLS {
+                s.board[x] = 0u8
+            }
+        } else {
+            y -= 1i64
+        }
+    }
+    if cleared > 0u64 {
+        s.score += line_score(cleared) * s.level
+        s.lines += cleared
+        s.level = 1u64 + s.lines / 10u64
+        s.flash = 16u64 + cleared * 3u64
+    }
+}
+
+priv fn spawn_next(mut s: Game) {
+    let k: u8 = s.next_kind
+    s.next_kind = pull_kind(mut s)
+    s.kind = k
+    s.rot = 0u8
+    s.px = 3i64
+    s.py = 0i64
+    if !can_place(s, s.kind, s.rot, s.px, s.py) {
+        s.phase = .Over
+    }
+}
+
+priv fn fx_next(mut s: Game) -> u64 {
+    let x: u64 = s.fx_rng
+    x ^= x << 13u64
+    x ^= x >> 7u64
+    x ^= x << 17u64
+    s.fx_rng = x
+    x
+}
+
+priv fn fx_unit(mut s: Game) -> f32 {
+    (fx_next(mut s) % 1000u64).to_f32() / 1000.0
+}
+
+priv fn add_splat(
+    mut s: Game,
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    len: f32,
+    width: f32,
+    life: u64,
+    kind: u8,
+) {
+    if s.splats.len() >= SPLAT_CAP {
+        return
+    }
+    s.splats.push(Splat {
+        x, y, vx, vy, len, width, life, ttl: life, kind
+    })
+}
+
+priv fn spawn_splatter(mut s: Game) {
+    let m: u16 = mask_for(s.kind, s.rot)
+    for cy in 0..4u64 {
+        for cx in 0..4u64 {
+            let shift: u16 = (cy * 4u64 + cx).to_u16()
+            if (m & (1u16 << shift)) == 0u16 {
+                continue
+            }
+            let below_i: u64 = (cy + 1u64) * 4u64 + cx
+            let has_below: bool = cy < 3u64 && (m & (1u16 << below_i.to_u16())) != 0u16
+            if has_below {
+                continue
+            }
+            let bx: i64 = s.px + cx.to_i64()
+            let by: i64 = s.py + cy.to_i64()
+            if bx < 0i64 || bx >= COLS_I || by < 0i64 || by >= ROWS_I {
+                continue
+            }
+            let px: f32 = (bx.to_u64().to_f32() + 0.5) * CELL
+            let edge_y: f32 = (by + 1i64).to_u64().to_f32() * CELL - 1.0
+
+            // Two wide pooling smears along the landing edge.
+            for j in 0..2u64 {
+                let smear_len: f32 = 10.0 + 24.0 * fx_unit(mut s)
+                let smear_w: f32 = 3.5 + 4.5 * fx_unit(mut s)
+                let smear_x: f32 = px - smear_len * 0.5 + (fx_unit(mut s) - 0.5) * 24.0
+                let smear_y: f32 = edge_y + (fx_unit(mut s) - 0.5) * 4.0
+                let smear_life: u64 = 24u64 + (fx_unit(mut s) * 18.0).to_u64()
+                add_splat(
+                    mut s, smear_x, smear_y, 0.0, 0.0, smear_len, smear_w, smear_life, 1u8
+                )
+            }
+
+            // A burst of droplets kicked outward and upward, falling under gravity.
+            for j in 0..8u64 {
+                let vx: f32 = (fx_unit(mut s) * 2.0 - 1.0) * (150.0 + 160.0 * fx_unit(mut s))
+                let vy: f32 = (fx_unit(mut s) * 2.0 - 1.0) * 120.0 - 60.0
+                let width: f32 = 3.0 + fx_unit(mut s) * 5.0
+                let life: u64 = 18u64 + (fx_unit(mut s) * 18.0).to_u64()
+                let dx: f32 = (fx_unit(mut s) - 0.5) * 30.0
+                add_splat(
+                    mut s, px + dx, edge_y - 1.0, vx, vy, 0.0, width, life, 0u8
+                )
+            }
+        }
+    }
+}
+
+priv fn update_splats(mut s: Game) {
+    let n: u64 = s.splats.len()
+    if n == 0u64 {
+        return
+    }
+    let dt: f32 = 0.033
+    let w: u64 = 0u64
+    for i in 0..n {
+        let p = s.splats[i]
+        if p.life > 1u64 {
+            let flying: bool = p.kind == 0u8
+            let nx: f32 = if flying { p.x + p.vx * dt } else { p.x }
+            let ny: f32 = if flying { p.y + p.vy * dt } else { p.y }
+            let nvx: f32 = if flying { p.vx * 0.985 } else { 0.0 }
+            let nvy: f32 = if flying { p.vy + SPLAT_GRAVITY * dt } else { 0.0 }
+            s.splats[w] = Splat {
+                x: nx
+                y: ny
+                vx: nvx
+                vy: nvy
+                len: p.len
+                width: p.width
+                life: p.life - 1u64
+                ttl: p.ttl
+                kind: p.kind
+            }
+            w += 1u64
+        }
+    }
+    s.splats.truncate(w)
+}
+
+priv fn lock_active(mut s: Game) {
+    if s.phase != .Playing {
+        return
+    }
+    let m: u16 = mask_for(s.kind, s.rot)
+    for cy in 0..4u64 {
+        for cx in 0..4u64 {
+            let shift: u16 = (cy * 4u64 + cx).to_u16()
+            if (m & (1u16 << shift)) == 0u16 {
+                continue
+            }
+            let bx: i64 = s.px + cx.to_i64()
+            let by: i64 = s.py + cy.to_i64()
+            if bx >= 0i64 && bx < COLS_I && by >= 0i64 && by < ROWS_I {
+                s.board[by.to_u64() * COLS + bx.to_u64()] = s.kind
+            }
+        }
+    }
+    spawn_splatter(mut s)
+    clear_lines(mut s)
+    spawn_next(mut s)
+}
+
+priv fn hard_drop(mut s: Game) {
+    if s.phase != .Playing {
+        return
+    }
+    let dist: u64 = 0u64
+    let kind: u8 = s.kind
+    let rot: u8 = s.rot
+    while can_place(s, kind, rot, s.px, s.py + 1i64) {
+        s.py += 1i64
+        dist += 1u64
+    }
+    s.score += dist * 2u64
+    lock_active(mut s)
+}
+
+priv fn tick_gravity(mut s: Game) {
+    if s.phase != .Playing {
+        return
+    }
+    if !try_move(mut s, 0i64, 1i64) {
+        lock_active(mut s)
+    }
+}
+
+priv fn start_game(mut s: Game) {
+    for i in 0..CELLS {
+        s.board[i] = 0u8
+    }
+    s.score = 0u64
+    s.lines = 0u64
+    s.level = 1u64
+    s.kind = 0u8
+    s.flash = 0u64
+    s.splats.clear()
+    s.phase = .Playing
+    spawn_next(mut s)
+}
+
+priv fn ghost_y(s: Game) -> i64 {
+    let gy: i64 = s.py
+    let kind: u8 = s.kind
+    let rot: u8 = s.rot
+    while can_place(s, kind, rot, s.px, gy + 1i64) {
+        gy += 1i64
+    }
+    gy
+}
+
+priv fn gravity_ms(level: u64) -> i64 {
+    let lv: u64 = if level > 10u64 { 10u64 } else { level }
+    let ms: i64 = 800i64 - (lv.to_i64() - 1i64) * 70i64
+    if ms < 90i64 { 90i64 } else { ms }
+}
+
+priv fn ensure_tick(mut s: Game, mut cmds: ui.Cmds<Msg>) {
+    if s.phase == .Playing && !s.tick_pending {
+        s.tick_seq += 1u64
+        let seq: u64 = s.tick_seq
+        cmds.after(std.time.millis(gravity_ms(s.level)), Msg.Tick { seq })
+        s.tick_pending = true
+    }
+}
+
+/// Start a fresh gravity interval and make any earlier queued Tick stale.
+priv fn reset_tick(mut s: Game, mut cmds: ui.Cmds<Msg>) {
+    s.tick_pending = false
+    ensure_tick(mut s, mut cmds)
+}
+
+priv fn ensure_anim(mut s: Game, mut cmds: ui.Cmds<Msg>) {
+    if !s.anim_pending {
+        cmds.after(std.time.millis(33), Msg.Anim)
+        s.anim_pending = true
+    }
+}
+
+priv fn status_text(s: Game) -> str {
+    match s.phase {
+        .Ready => "press enter or space to start"
+        .Playing => "playing"
+        .Paused => "paused. press p to resume"
+        .Over => "game over. press enter to restart"
+    }
+}
+
+priv fn on_game(mut s: Game, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Left => {
+            let _ = try_move(mut s, 0i64 - 1i64, 0i64)
+        }
+        .Right => {
+            let _ = try_move(mut s, 1i64, 0i64)
+        }
+        .SoftDrop => {
+            if try_move(mut s, 0i64, 1i64) {
+                s.score += 1u64
+            } else if s.phase == .Playing {
+                // Soft-dropping into the floor locks at once instead of stalling until Tick.
+                lock_active(mut s)
+                if s.phase == .Playing {
+                    reset_tick(mut s, mut cmds)
+                }
+            }
+        }
+        .RotateCW => rotate_piece(mut s, 1i64)
+        .RotateCCW => rotate_piece(mut s, 0i64 - 1i64)
+        .HardDrop => {
+            hard_drop(mut s)
+            if s.phase == .Playing {
+                reset_tick(mut s, mut cmds)
+            }
+        }
+        .Primary => {
+            if s.phase == .Playing {
+                hard_drop(mut s)
+                if s.phase == .Playing {
+                    reset_tick(mut s, mut cmds)
+                }
+            } else {
+                if s.phase == .Paused {
+                    s.phase = .Playing
+                } else {
+                    start_game(mut s)
+                }
+                reset_tick(mut s, mut cmds)
+            }
+        }
+        .Start => {
+            if s.phase == .Paused {
+                s.phase = .Playing
+                reset_tick(mut s, mut cmds)
+            } else if s.phase != .Playing {
+                start_game(mut s)
+                reset_tick(mut s, mut cmds)
+            }
+        }
+        .Pause => {
+            if s.phase == .Playing {
+                s.phase = .Paused
+            } else if s.phase == .Paused {
+                s.phase = .Playing
+                reset_tick(mut s, mut cmds)
+            }
+        }
+        .Restart => {
+            start_game(mut s)
+            reset_tick(mut s, mut cmds)
+        }
+        .Tick { seq } => {
+            if seq == s.tick_seq {
+                s.tick_pending = false
+                if s.phase == .Playing {
+                    tick_gravity(mut s)
+                    if s.phase == .Playing {
+                        ensure_tick(mut s, mut cmds)
+                    }
+                }
+            }
+        }
+        .Anim => {
+            s.anim_pending = false
+            s.anim += 1u64
+            if s.splats.len() > 0u64 {
+                update_splats(mut s)
+            }
+            if s.flash > 0u64 {
+                s.flash -= 1u64
+            }
+        }
+    }
+    ensure_anim(mut s, mut cmds)
+    move cmds
+}
+
+// ---- Rendering: site-inspired black, rust, ink-red and bone palette ----
+
+priv fn piece_color(kind: u8) -> ui.Color {
+    if kind == 1u8 {
+        // I: bone / paper
+        ui.Color.srgb(242u8, 237u8, 227u8, 1.0)
+    } else if kind == 2u8 {
+        // O: hot blood red
+        ui.Color.srgb(255u8, 66u8, 88u8, 1.0)
+    } else if kind == 3u8 {
+        // T: website primary red #dc1f3a
+        ui.Color.srgb(220u8, 31u8, 58u8, 1.0)
+    } else if kind == 4u8 {
+        // S: arterial brick
+        ui.Color.srgb(179u8, 22u8, 43u8, 1.0)
+    } else if kind == 5u8 {
+        // Z: dried oxblood
+        ui.Color.srgb(111u8, 11u8, 26u8, 1.0)
+    } else if kind == 6u8 {
+        // J: dark crimson
+        ui.Color.srgb(158u8, 17u8, 39u8, 1.0)
+    } else {
+        // L: warm red
+        ui.Color.srgb(201u8, 24u8, 49u8, 1.0)
+    }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+/// Shader-style flowing blood plasma behind the well: layered sine waves, a ridged
+/// vein term, a soft vignette, and an expanding shock ring while `pulse` decays after a clear.
+priv fn plasma_ink(t: f32, u: f32, v: f32, pulse: f32) -> ui.Color {
+    let a: f32 = std.f32.sin(u * 4.6 + t * 0.85) * 0.5
+        + std.f32.sin(v * 6.2 - t * 0.65) * 0.5
+    let b: f32 = std.f32.sin((u + v) * 5.0 + t * 1.15)
+    let w: f32 = std.f32.sin((u - v) * 3.0 - t * 0.45)
+    let wave: f32 = clamp_f32(0.5 + 0.34 * a + 0.22 * b + 0.16 * w, 0.0, 1.0)
+    let ridge: f32 = 1.0 - abs_f32(std.f32.sin(u * 7.0 + v * 4.0 + t * 0.8))
+    let vein: f32 = ridge * ridge * ridge * 0.42
+
+    let ex: f32 = u - 0.5
+    let ey: f32 = v - 0.5
+    let vig: f32 = clamp_f32(1.0 - (ex * ex * 2.4 + ey * ey * 1.25) * 1.2, 0.32, 1.0)
+    let energy: f32 = clamp_f32(wave * 0.8 + vein, 0.0, 1.0) * vig
+
+    let dx: f32 = ex * 0.5
+    let dy: f32 = ey
+    let dist: f32 = std.f32.sqrt(dx * dx + dy * dy)
+    let ring_r: f32 = (1.0 - pulse) * 0.66
+    let ring: f32 = clamp_f32(1.0 - abs_f32(dist - ring_r) * 13.0, 0.0, 1.0)
+    let ring2: f32 = ring * ring * pulse
+
+    let r: f32 = 9.0 + 31.0 * energy + 82.0 * ring2
+    let g: f32 = 7.0 + 8.0 * energy + 20.0 * ring2
+    let blue: f32 = 10.0 + 17.0 * energy + 34.0 * ring2
+    ui.Color.srgb(
+        clamp_f32(r, 0.0, 255.0).to_u8(),
+        clamp_f32(g, 0.0, 255.0).to_u8(),
+        clamp_f32(blue, 0.0, 255.0).to_u8(),
+        1.0,
+    )
+}
+
+priv fn fill_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let a = ui.canvas.Pt.new(x, y)
+    let b = ui.canvas.Pt.new(x + w, y)
+    let p = ui.canvas.Pt.new(x + w, y + h)
+    let d = ui.canvas.Pt.new(x, y + h)
+    c.tri_solid(a, b, p, ink, 0u32)
+    c.tri_solid(a, p, d, ink, 0u32)
+}
+
+priv fn fill_rect_stroke(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: h, ink: ink }
+    let a = ui.canvas.Pt.new(x, y + h / 2.0)
+    let b = ui.canvas.Pt.new(x + w, y + h / 2.0)
+    c.line(a, b, st)
+}
+
+priv fn draw_block_px(mut c: ui.canvas.Ctx, x: f32, y: f32, cell: f32, kind: u8, dim: bool) {
+    let gap: f32 = 2.0
+    let ink: ui.Color = piece_color(kind)
+    if dim {
+        let board_bg = ui.Color.srgb(11u8, 10u8, 10u8, 1.0)
+        let faint = ui.Color.mix_srgb(board_bg, ink, 0.28)
+        fill_rect_stroke(mut c, x + gap, y + gap, cell - gap * 2.0, cell - gap * 2.0, faint)
+    } else {
+        fill_rect_stroke(mut c, x + gap, y + gap, cell - gap * 2.0, cell - gap * 2.0, ink)
+    }
+}
+
+priv fn draw_piece_at(mut c: ui.canvas.Ctx, kind: u8, rot: u8, px: i64, py: i64, cell: f32, dim: bool) {
+    let m: u16 = mask_for(kind, rot)
+    for cy in 0..4u64 {
+        for cx in 0..4u64 {
+            let shift: u16 = (cy * 4u64 + cx).to_u16()
+            if (m & (1u16 << shift)) == 0u16 {
+                continue
+            }
+            let bx: i64 = px + cx.to_i64()
+            let by: i64 = py + cy.to_i64()
+            if bx >= 0i64 && bx < COLS_I && by >= 0i64 && by < ROWS_I {
+                draw_block_px(
+                    mut c,
+                    bx.to_u64().to_f32() * cell,
+                    by.to_u64().to_f32() * cell,
+                    cell,
+                    kind,
+                    dim,
+                )
+            }
+        }
+    }
+}
+
+priv fn paint_drop(mut c: ui.canvas.Ctx) {
+    // A blood-drop mark echoing the site's ink-droplet logo.
+    let red = ui.Color.srgb(220u8, 31u8, 58u8, 1.0)
+    let tip = ui.canvas.Pt.new(17.0, 2.0)
+    let left = ui.canvas.Pt.new(8.0, 25.0)
+    let right = ui.canvas.Pt.new(26.0, 25.0)
+    c.tri_solid(tip, left, right, red, 0u32)
+    let disk = ui.canvas.StrokeStyle { width: 14.0, ink: red }
+    c.arc(ui.canvas.Pt.new(17.0, 29.0), 7.0, 0.0, 6.2831855, disk)
+    let halo = ui.canvas.StrokeStyle {
+        width: 2.0
+        ink: ui.Color.srgb(255u8, 66u8, 88u8, 0.35)
+        drift: ui.canvas.Drift.Breathe { period_ns: 2_200_000_000u64, low: 0.12 }
+    }
+    c.arc(ui.canvas.Pt.new(17.0, 29.0), 10.5, 0.0, 6.2831855, halo)
+}
+
+priv fn draw_piece_glow(mut c: ui.canvas.Ctx, kind: u8, rot: u8, px: i64, py: i64, cell: f32, alpha: f32) {
+    let m: u16 = mask_for(kind, rot)
+    let ink = ui.Color.srgb(255u8, 90u8, 104u8, alpha)
+    let pad: f32 = 4.0
+    for cy in 0..4u64 {
+        for cx in 0..4u64 {
+            let shift: u16 = (cy * 4u64 + cx).to_u16()
+            if (m & (1u16 << shift)) == 0u16 {
+                continue
+            }
+            let bx: i64 = px + cx.to_i64()
+            let by: i64 = py + cy.to_i64()
+            if bx >= 0i64 && bx < COLS_I && by >= 0i64 && by < ROWS_I {
+                let x: f32 = bx.to_u64().to_f32() * cell
+                let y: f32 = by.to_u64().to_f32() * cell
+                fill_rect_stroke(mut c, x - pad, y - pad, cell + pad * 2.0, cell + pad * 2.0, ink)
+            }
+        }
+    }
+}
+
+priv fn paint_board(s: Game, mut c: ui.canvas.Ctx) {
+    let grid = ui.Color.srgb(30u8, 27u8, 26u8, 1.0)
+    let border = ui.Color.srgb(52u8, 50u8, 48u8, 1.0)
+
+    let t: f32 = s.anim.to_f32() * 0.033
+    let pulse: f32 = clamp_f32(s.flash.to_f32() / 28.0, 0.0, 1.0)
+    let glow_pulse: f32 = 0.5 + 0.5 * std.f32.sin(t * 3.6)
+
+    // Animated plasma field: 4x8 quad mesh with per-vertex Gouraud inks (64 triangles).
+    let nx: u64 = 4u64
+    let ny: u64 = 8u64
+    for iy in 0..ny {
+        let v0: f32 = iy.to_f32() / ny.to_f32()
+        let v1: f32 = (iy + 1u64).to_f32() / ny.to_f32()
+        let y0: f32 = v0 * BOARD_PX_H
+        let y1: f32 = v1 * BOARD_PX_H
+        for ix in 0..nx {
+            let u0: f32 = ix.to_f32() / nx.to_f32()
+            let u1: f32 = (ix + 1u64).to_f32() / nx.to_f32()
+            let x0: f32 = u0 * BOARD_PX_W
+            let x1: f32 = u1 * BOARD_PX_W
+            let c00 = plasma_ink(t, u0, v0, pulse)
+            let c10 = plasma_ink(t, u1, v0, pulse)
+            let c11 = plasma_ink(t, u1, v1, pulse)
+            let c01 = plasma_ink(t, u0, v1, pulse)
+            let a = ui.canvas.Pt.new(x0, y0)
+            let b = ui.canvas.Pt.new(x1, y0)
+            let p = ui.canvas.Pt.new(x1, y1)
+            let d = ui.canvas.Pt.new(x0, y1)
+            c.tri(a, b, p, c00, c10, c11, 0u32)
+            c.tri(a, p, d, c00, c11, c01, 0u32)
+        }
+    }
+
+    // Flowing arterial streaks (drift-driven strokes animate smoothly between draws).
+    let flow_a = ui.canvas.StrokeStyle {
+        width: 2.6
+        ink: ui.Color.srgb(220u8, 31u8, 58u8, 0.17)
+        tail_feather_px: 115.0
+        drift: ui.canvas.Drift.Slide { period_ns: 5_600_000_000u64 }
+    }
+    let flow_b = ui.canvas.StrokeStyle {
+        width: 1.8
+        ink: ui.Color.srgb(255u8, 66u8, 88u8, 0.14)
+        tail_feather_px: 90.0
+        drift: ui.canvas.Drift.Slide { period_ns: 7_300_000_000u64 }
+    }
+    let flow_c = ui.canvas.StrokeStyle {
+        width: 2.0
+        ink: ui.Color.srgb(158u8, 17u8, 39u8, 0.20)
+        tail_feather_px: 130.0
+        drift: ui.canvas.Drift.Slide { period_ns: 4_900_000_000u64 }
+    }
+    c.quad_bezier(
+        ui.canvas.Pt.new(22.0, -24.0),
+        ui.canvas.Pt.new(210.0, 150.0),
+        ui.canvas.Pt.new(260.0, 430.0),
+        flow_a,
+    )
+    c.quad_bezier(
+        ui.canvas.Pt.new(264.0, -40.0),
+        ui.canvas.Pt.new(38.0, 230.0),
+        ui.canvas.Pt.new(78.0, 590.0),
+        flow_b,
+    )
+    c.quad_bezier(
+        ui.canvas.Pt.new(140.0, -30.0),
+        ui.canvas.Pt.new(200.0, 300.0),
+        ui.canvas.Pt.new(120.0, 590.0),
+        flow_c,
+    )
+
+    for gx in 1..COLS {
+        fill_rect_stroke(mut c, gx.to_f32() * CELL, 0.0, 1.0, BOARD_PX_H, grid)
+    }
+    for gy in 1..ROWS {
+        fill_rect_stroke(mut c, 0.0, gy.to_f32() * CELL, BOARD_PX_W, 1.0, grid)
+    }
+
+    for y in 0..ROWS {
+        for x in 0..COLS {
+            let k: u8 = s.board[y * COLS + x]
+            if k != 0u8 {
+                draw_block_px(
+                    mut c,
+                    x.to_f32() * CELL,
+                    y.to_f32() * CELL,
+                    CELL,
+                    k,
+                    false,
+                )
+            }
+        }
+    }
+
+    if (s.phase == .Playing || s.phase == .Paused) && s.kind != 0u8 {
+        if s.phase == .Playing {
+            let gy: i64 = ghost_y(s)
+            draw_piece_at(mut c, s.kind, s.rot, s.px, gy, CELL, true)
+        }
+        let halo: f32 = 0.11 + 0.09 * glow_pulse + 0.18 * pulse
+        draw_piece_glow(mut c, s.kind, s.rot, s.px, s.py, CELL, halo)
+        draw_piece_at(mut c, s.kind, s.rot, s.px, s.py, CELL, false)
+    }
+
+    // Thin border drawn with triangles, then a pulsing crimson stroke frame.
+    fill_rect(mut c, 0.0, 0.0, BOARD_PX_W, 2.0, border)
+    fill_rect(mut c, 0.0, BOARD_PX_H - 2.0, BOARD_PX_W, 2.0, border)
+    fill_rect(mut c, 0.0, 0.0, 2.0, BOARD_PX_H, border)
+    fill_rect(mut c, BOARD_PX_W - 2.0, 0.0, 2.0, BOARD_PX_H, border)
+
+    let edge_a: f32 = clamp_f32(0.26 + 0.22 * glow_pulse + 0.5 * pulse, 0.0, 1.0)
+    let edge_ink = ui.Color.srgb(255u8, 66u8, 88u8, edge_a)
+    let edge_st = ui.canvas.StrokeStyle { width: 2.0, ink: edge_ink }
+    let inset: f32 = 4.0
+    c.line(ui.canvas.Pt.new(inset, inset), ui.canvas.Pt.new(BOARD_PX_W - inset, inset), edge_st)
+    c.line(
+        ui.canvas.Pt.new(BOARD_PX_W - inset, inset),
+        ui.canvas.Pt.new(BOARD_PX_W - inset, BOARD_PX_H - inset),
+        edge_st,
+    )
+    c.line(
+        ui.canvas.Pt.new(BOARD_PX_W - inset, BOARD_PX_H - inset),
+        ui.canvas.Pt.new(inset, BOARD_PX_H - inset),
+        edge_st,
+    )
+    c.line(
+        ui.canvas.Pt.new(inset, BOARD_PX_H - inset),
+        ui.canvas.Pt.new(inset, inset),
+        edge_st,
+    )
+}
+
+priv fn paint_splats(s: Game, mut c: ui.canvas.Ctx) {
+    for i in 0..s.splats.len() {
+        let p = s.splats[i]
+        let lf: f32 = clamp_f32(p.life.to_f32() / p.ttl.to_f32(), 0.0, 1.0)
+        if p.kind == 0u8 {
+            // Flying droplet: a rounded streak trailing its velocity, fading with age.
+            let tail: f32 = 0.032
+            let ex: f32 = p.x - p.vx * tail - 0.35
+            let ey: f32 = p.y - p.vy * tail
+            let w: f32 = p.width * (0.55 + 0.45 * lf)
+            let a: f32 = clamp_f32(0.25 + 0.75 * lf, 0.0, 1.0)
+            let r: f32 = 150.0 + 105.0 * lf
+            let g: f32 = 14.0 + 52.0 * lf
+            let blue: f32 = 28.0 + 60.0 * lf
+            let st = ui.canvas.StrokeStyle {
+                width: w
+                ink: ui.Color.srgb(r.to_u8(), g.to_u8(), blue.to_u8(), a)
+                caps: ui.CAP_ROUND
+            }
+            c.line(ui.canvas.Pt.new(p.x, p.y), ui.canvas.Pt.new(ex, ey), st)
+        } else {
+            // Pooling smear on the landing surface.
+            let w: f32 = p.width * (0.70 + 0.30 * lf)
+            let a: f32 = clamp_f32(0.22 + 0.72 * lf, 0.0, 1.0)
+            let r: f32 = 126.0 + 74.0 * lf
+            let g: f32 = 12.0 + 36.0 * lf
+            let blue: f32 = 24.0 + 42.0 * lf
+            let st = ui.canvas.StrokeStyle {
+                width: w
+                ink: ui.Color.srgb(r.to_u8(), g.to_u8(), blue.to_u8(), a)
+                caps: ui.CAP_ROUND
+            }
+            c.line(
+                ui.canvas.Pt.new(p.x, p.y),
+                ui.canvas.Pt.new(p.x + p.len, p.y + 0.6),
+                st,
+            )
+        }
+    }
+}
+
+priv fn paint_next(kind: u8, mut c: ui.canvas.Ctx) {
+    let cell: f32 = 20.0
+    let ox: f32 = 20.0
+    let oy: f32 = 8.0
+    let m: u16 = mask_for(kind, 0u8)
+    for cy in 0..4u64 {
+        for cx in 0..4u64 {
+            let shift: u16 = (cy * 4u64 + cx).to_u16()
+            if (m & (1u16 << shift)) == 0u16 {
+                continue
+            }
+            draw_block_px(
+                mut c,
+                ox + cx.to_f32() * cell,
+                oy + cy.to_f32() * cell,
+                cell,
+                kind,
+                false,
+            )
+        }
+    }
+}
+
+priv fn draw_game(s: Game, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(9u8, 9u8, 9u8, 1.0))
+        pad: ui.Insets.all(28.0)
+    })
+    let title = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(220u8, 31u8, 58u8, 1.0))
+        font: ui.Font.sized(30.0, ui.FACE_BOLD)
+    })
+    let tagline = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(162u8, 162u8, 162u8, 1.0))
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+    let warn = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(255u8, 66u8, 88u8, 1.0))
+        font: ui.Font.sized(11.0, ui.FACE_MONO)
+    })
+    let label = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(162u8, 162u8, 162u8, 1.0))
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+    let value = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(242u8, 237u8, 227u8, 1.0))
+        font: ui.Font.sized(26.0, ui.FACE_TABULAR_MONO)
+    })
+    let small_value = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(242u8, 237u8, 227u8, 1.0))
+        font: ui.Font.sized(18.0, ui.FACE_TABULAR_MONO)
+    })
+    let hint = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(210u8, 206u8, 198u8, 1.0))
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+    let footer = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(122u8, 116u8, 109u8, 1.0))
+        font: ui.Font.sized(11.0, ui.FACE_MONO)
+    })
+    let status = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(255u8, 66u8, 88u8, 1.0))
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+    let rule = v.style(ui.Style { bg: .Some(ui.Color.srgb(220u8, 31u8, 58u8, 1.0)) })
+    let board_style = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(11u8, 10u8, 10u8, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(52u8, 50u8, 48u8, 1.0))
+        clip_children: true
+    })
+    let next_style = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(19u8, 18u8, 17u8, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(52u8, 50u8, 48u8, 1.0))
+        clip_children: true
+    })
+
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
+        v.key(ui.KeyIn.Left, ui.Mods {}, Msg.Left)
+        v.key(ui.KeyIn.Right, ui.Mods {}, Msg.Right)
+        v.key(ui.KeyIn.Down, ui.Mods {}, Msg.SoftDrop)
+        v.key(ui.KeyIn.Up, ui.Mods {}, Msg.RotateCW)
+        v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Primary)
+        v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Start)
+        v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods {}, Msg.Left)
+        v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods {}, Msg.Right)
+        v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods {}, Msg.SoftDrop)
+        v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods {}, Msg.RotateCW)
+        v.key(ui.KeyIn.Char { ch: 'x' }, ui.Mods {}, Msg.RotateCW)
+        v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods {}, Msg.RotateCCW)
+        v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods {}, Msg.Pause)
+        v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, Msg.Restart)
+
+        v.row("header", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.canvas("drop", ui.Size { w: 34.0, h: 44.0 }) { mut c, _ =>
+                paint_drop(mut c)
+            }
+            v.col("brand", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("title", "blood tetris", title)
+                v.text("tagline", "a stupidly fast puzzle", tagline)
+            }
+            v.space()
+            v.text("warn", "early pre-alpha", warn)
+        }
+
+        v.rect("rule", ui.Box { h: .Fixed(1.0), style: rule })
+
+        v.row("main", ui.Box { gap: 24.0, align: .Start }) { mut v =>
+            v.stack("board_stack", ui.Box { w: .Fixed(BOARD_PX_W), h: .Fixed(BOARD_PX_H) }) { mut v =>
+                v.canvas_styled("board", ui.Size { w: BOARD_PX_W, h: BOARD_PX_H }, board_style) { mut c, _ =>
+                    paint_board(s, mut c)
+                }
+                v.canvas("splatter", ui.Size { w: BOARD_PX_W, h: BOARD_PX_H }) { mut c, _ =>
+                    paint_splats(s, mut c)
+                }
+            }
+            v.col("rail", ui.Box { w: .Fixed(240.0), gap: 14.0 }) { mut v =>
+                v.col("scorebox", ui.Box { gap: 0.0 }) { mut v =>
+                    v.text("score_l", "score", label)
+                    v.text("score_v", "${s.score}", value)
+                }
+                v.row("stats", ui.Box { gap: 28.0 }) { mut v =>
+                    v.col("linesbox", ui.Box { gap: 0.0 }) { mut v =>
+                        v.text("lines_l", "lines", label)
+                        v.text("lines_v", "${s.lines}", small_value)
+                    }
+                    v.col("levelbox", ui.Box { gap: 0.0 }) { mut v =>
+                        v.text("level_l", "level", label)
+                        v.text("level_v", "${s.level}", small_value)
+                    }
+                }
+                v.col("nextbox", ui.Box { gap: 4.0 }) { mut v =>
+                    v.text("next_l", "next", label)
+                    v.canvas_styled("next", ui.Size { w: NEXT_PX_W, h: NEXT_PX_H }, next_style) { mut c, _ =>
+                        paint_next(s.next_kind, mut c)
+                    }
+                }
+                v.rect("rule2", ui.Box { h: .Fixed(1.0), style: rule })
+                v.col("keys", ui.Box { gap: 3.0 }) { mut v =>
+                    v.text("keys_l", "controls", label)
+                    v.text("k1", "left / right   move", hint)
+                    v.text("k2", "up / x         rotate", hint)
+                    v.text("k3", "down           soft drop", hint)
+                    v.text("k4", "space          hard drop", hint)
+                    v.text("k5", "p              pause", hint)
+                    v.text("k6", "r              restart", hint)
+                }
+                v.space()
+                v.text("status", status_text(s), status)
+            }
+        }
+
+        v.text("footer", "no garbage collector. do not use in production.", footer)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.run("blood tetris", WINDOW_W, WINDOW_H, new_game(), draw_game, on_game)
+    }
+}

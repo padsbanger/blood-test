@@ -1,0 +1,215 @@
+namespace tetris
+
+test "new game starts ready with an empty board" {
+    let s = new_game()
+    assert s.phase == .Ready
+    assert s.board.len() == CELLS
+    for i in 0..CELLS {
+        assert s.board[i] == 0u8
+    }
+    assert s.next_kind >= 1u8 && s.next_kind <= 7u8
+    assert !s.tick_pending
+}
+
+test "seven-bag yields every tetromino exactly once" {
+    let s = new_game()
+    s.bag = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    s.bag_pos = 7u64
+    let seen: [bool; 8] = [false, false, false, false, false, false, false, false]
+    for _ in 0..7u64 {
+        let k: u8 = pull_kind(mut s)
+        assert k >= 1u8 && k <= 7u8
+        assert !seen[k.to_u64()]
+        seen[k.to_u64()] = true
+    }
+}
+
+test "enter starts a game and schedules gravity" {
+    let s = new_game()
+    let out = on_game(mut s, .Start, ui.Cmds.new<Msg>())
+    assert s.phase == .Playing
+    assert s.kind != 0u8
+    assert s.tick_pending
+    assert s.anim_pending
+    assert ui.Cmds.len(out) == 2u64
+}
+
+test "animation frames advance the plasma and reschedule themselves" {
+    let s = new_game()
+    let _ = on_game(mut s, .Start, ui.Cmds.new<Msg>())
+    let a0: u64 = s.anim
+    s.flash = 2u64
+    let out = on_game(mut s, .Anim, ui.Cmds.new<Msg>())
+    assert s.anim == a0 + 1u64
+    assert s.flash == 1u64
+    assert s.anim_pending
+    assert ui.Cmds.len(out) == 1u64
+    let out2 = on_game(mut s, .Tick { seq: s.tick_seq }, ui.Cmds.new<Msg>())
+    assert s.anim_pending
+    assert ui.Cmds.len(out2) >= 1u64
+}
+
+test "left, right and rotate move the active piece" {
+    let s = new_game()
+    let _ = on_game(mut s, .Start, ui.Cmds.new<Msg>())
+    s.kind = 3u8
+    s.rot = 0u8
+    s.px = 3i64
+    s.py = 0i64
+    let x0: i64 = s.px
+    let _ = on_game(mut s, .Left, ui.Cmds.new<Msg>())
+    assert s.px == x0 - 1i64
+    let _ = on_game(mut s, .Right, ui.Cmds.new<Msg>())
+    assert s.px == x0
+    let _ = on_game(mut s, .RotateCW, ui.Cmds.new<Msg>())
+    assert s.rot == 1u8
+    let _ = on_game(mut s, .RotateCCW, ui.Cmds.new<Msg>())
+    assert s.rot == 0u8
+}
+
+test "pieces stop at the left wall" {
+    let s = new_game()
+    let _ = on_game(mut s, .Start, ui.Cmds.new<Msg>())
+    s.kind = 3u8
+    s.rot = 0u8
+    s.px = 0i64
+    s.py = 0i64
+    let _ = on_game(mut s, .Left, ui.Cmds.new<Msg>())
+    assert s.px == 0i64
+}
+
+test "completing a row clears it and awards score" {
+    let s = new_game()
+    let _ = on_game(mut s, .Start, ui.Cmds.new<Msg>())
+    for i in 0..CELLS {
+        s.board[i] = 0u8
+    }
+    for x in 0..9u64 {
+        s.board[19u64 * COLS + x] = 3u8
+    }
+    s.kind = 1u8
+    s.rot = 1u8
+    s.px = 7i64
+    s.py = 16i64
+    s.score = 0u64
+    s.lines = 0u64
+    s.level = 1u64
+    let _ = on_game(mut s, .HardDrop, ui.Cmds.new<Msg>())
+    assert s.lines == 1u64
+    assert s.score >= 100u64
+    assert s.flash > 0u64
+    assert s.board[19u64 * COLS + 9u64] != 0u8
+}
+
+test "soft drop locks at the floor and resets gravity" {
+    let s = new_game()
+    let _ = on_game(mut s, .Start, ui.Cmds.new<Msg>())
+    for i in 0..CELLS {
+        s.board[i] = 0u8
+    }
+    s.kind = 2u8
+    s.rot = 0u8
+    s.px = 3i64
+    s.py = 18i64
+    let seq0: u64 = s.tick_seq
+    let _ = on_game(mut s, .SoftDrop, ui.Cmds.new<Msg>())
+    assert s.tick_seq > seq0
+    let filled: u64 = 0u64
+    for i in 0..CELLS {
+        if s.board[i] != 0u8 {
+            filled += 1u64
+        }
+    }
+    assert filled >= 4u64
+    assert s.splats.len() > 0u64
+}
+
+test "hard drop resets gravity and stale ticks are ignored" {
+    let s = new_game()
+    let _ = on_game(mut s, .Start, ui.Cmds.new<Msg>())
+    let seq0: u64 = s.tick_seq
+    assert seq0 > 0u64 && s.tick_pending
+    let _ = on_game(mut s, .HardDrop, ui.Cmds.new<Msg>())
+    assert s.tick_seq > seq0
+    assert s.tick_pending
+    let py0: i64 = s.py
+    let _ = on_game(mut s, .Tick { seq: seq0 }, ui.Cmds.new<Msg>())
+    assert s.py == py0
+    assert s.tick_pending
+}
+
+test "landing a piece emits blood splatter that animates and fades" {
+    let s = new_game()
+    let _ = on_game(mut s, .Start, ui.Cmds.new<Msg>())
+    assert s.splats.len() == 0u64
+    let _ = on_game(mut s, .HardDrop, ui.Cmds.new<Msg>())
+    assert s.splats.len() > 0u64
+    let count0: u64 = s.splats.len()
+    let _ = on_game(mut s, .Anim, ui.Cmds.new<Msg>())
+    assert s.splats.len() > 0u64 && s.splats.len() <= count0
+    for _ in 0..80u64 {
+        let _ = on_game(mut s, .Anim, ui.Cmds.new<Msg>())
+    }
+    assert s.splats.len() == 0u64
+}
+
+test "restart clears lingering splatter" {
+    let s = new_game()
+    let _ = on_game(mut s, .Start, ui.Cmds.new<Msg>())
+    let _ = on_game(mut s, .HardDrop, ui.Cmds.new<Msg>())
+    assert s.splats.len() > 0u64
+    let _ = on_game(mut s, .Restart, ui.Cmds.new<Msg>())
+    assert s.splats.len() == 0u64
+}
+
+test "plasma shade evolves with time and clear pulse" {
+    let a = plasma_ink(0.0, 0.5, 0.5, 0.0)
+    let b = plasma_ink(1.2, 0.5, 0.5, 0.0)
+    let c = plasma_ink(0.0, 0.5, 0.5, 1.0)
+    assert a != b
+    assert a != c
+}
+
+test "p pauses and resumes, and a tick reschedules itself" {
+    let s = new_game()
+    let _ = on_game(mut s, .Start, ui.Cmds.new<Msg>())
+    assert s.tick_pending
+    let _ = on_game(mut s, .Pause, ui.Cmds.new<Msg>())
+    assert s.phase == .Paused
+    let _ = on_game(mut s, .Pause, ui.Cmds.new<Msg>())
+    assert s.phase == .Playing
+    assert s.tick_pending
+    let out = on_game(mut s, .Tick { seq: s.tick_seq }, ui.Cmds.new<Msg>())
+    assert s.phase == .Playing
+    assert s.tick_pending
+    assert ui.Cmds.len(out) == 1u64
+}
+
+test "spawning into a blocked stack ends the game" {
+    let s = new_game()
+    let _ = on_game(mut s, .Start, ui.Cmds.new<Msg>())
+    for y in 0..4u64 {
+        for x in 0..COLS {
+            s.board[y * COLS + x] = 2u8
+        }
+    }
+    s.next_kind = 2u8
+    spawn_next(mut s)
+    assert s.phase == .Over
+}
+
+test "keyboard bindings drive the game in a headless scene" {
+    let s = new_game()
+    let w = ui.Scene.open<Msg>(64u64, WINDOW_W, WINDOW_H)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_game)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Enter }, draw_game, on_game)
+    assert s.phase == .Playing
+    assert s.tick_pending
+    let x0: i64 = s.px
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Left }, draw_game, on_game)
+    assert s.px == x0 - 1i64
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 'p' } }, draw_game, on_game)
+    assert s.phase == .Paused
+}
