@@ -1,0 +1,395 @@
+namespace browser
+
+// Helper for pure JS tests.
+priv fn js_run_in(html: str, src: str) -> (Document, JsRuntime) {
+    let doc = parse_html_document(html)
+    let rt = js_new_runtime("https://example.test/", doc.nodes.len())
+    run_js_code(mut rt, mut doc, src)
+    (doc, rt)
+}
+
+priv fn layout_for(html: str, css: str) -> State {
+    let s = State {}
+    s.dom = parse_html_document(html)
+    s.url = "https://example.test/"
+    s.rules = ua_rules()
+    let extra: Vec<CssRule> = parse_stylesheet(css)
+    for r in move extra { s.rules.push(r) }
+    s
+}
+
+priv fn blocks_text(blocks: Vec<RenderBlock>) -> str {
+    let out = std.text.Builder.new()
+    for bi in 0..blocks.len() {
+        let kind: RenderBlockKind = blocks[bi].kind.clone()
+        match kind {
+            RenderBlockKind.Text { lines, .. } => {
+                for line in move lines {
+                    out.push_byte(10u8)
+                    for run in move line.runs {
+                        out.push_str(run.text)
+                    }
+                }
+            }
+            RenderBlockKind.Image { image } => {
+                out.push_byte(10u8)
+                out.push_str("[IMG ${image.src}]")
+            }
+            RenderBlockKind.Hr { .. } => { out.push_byte(10u8); out.push_str("---") }
+            RenderBlockKind.Spacer { .. } => {}
+        }
+    }
+    out.finish()
+}
+
+// ---- HTML / DOM ----
+
+test "URL normalization and resolution handle root, directory and relative links" {
+    assert normalize_url("example.com") == "https://example.com"
+    assert normalize_url("  http://example.com/x  ") == "http://example.com/x"
+    assert normalize_url("localhost:8080") == "http://localhost:8080"
+    assert normalize_url("   ") == ""
+    assert resolve_url("https://example.com/a/b.html", "c.html") == "https://example.com/a/c.html"
+    assert resolve_url("https://example.com/a/", "c.html") == "https://example.com/a/c.html"
+    assert resolve_url("https://example.com/", "c.html") == "https://example.com/c.html"
+    assert resolve_url("https://example.com", "c.html") == "https://example.com/c.html"
+    assert resolve_url("https://example.com/a/b", "/root") == "https://example.com/root"
+    assert resolve_url("https://example.com/a/b", "//cdn.test/x") == "https://cdn.test/x"
+    assert resolve_url("https://example.com/a/b?x=1", "c.html") == "https://example.com/a/c.html"
+    assert resolve_url("https://example.com/a/b", "#frag") == ""
+    assert resolve_url("https://example.com/a/b", "mailto:a@b.c") == ""
+}
+
+test "HTML parsing builds a DOM with title, attributes, entities and raw script text" {
+    let html = "<html><head><title>Hello &amp; World</title><style>p{color:red}</style></head><body><div id='main' class='a b'><p>One &lt;two&gt; &#65;&#x42;</p><script>var s = '<not-a-tag>';</script></div></body></html>"
+    let doc = parse_html_document(html)
+    assert dom_document_title(doc) == "Hello & World"
+    let main = dom_find_by_id(doc, 0u64, "main")
+    assert main != NO_NODE
+    assert dom_has_class(doc, main, "a") && dom_has_class(doc, main, "b")
+    let p = dom_find_first_tag(doc, main, "p")
+    assert p != NO_NODE
+    assert dom_text_content(doc, p) == "One <two> AB"
+    let scripts = collect_scripts(doc)
+    assert scripts.len() == 1u64
+    assert scripts[0].code == "var s = '<not-a-tag>';"
+    let styles = collect_style_texts(doc)
+    assert styles.len() == 1u64
+    assert styles[0] == "p{color:red}"
+}
+
+test "HTML parser closes omitted list items and turns innerHTML into nodes" {
+    let doc = parse_html_document("<ul><li>One<li>Two</ul>")
+    let items = query_selector_all(doc, 0u64, "li")
+    assert items.len() == 2u64
+    assert dom_text_content(doc, items[0]) == "One"
+    assert dom_text_content(doc, items[1]) == "Two"
+    let body = dom_find_first_tag(doc, 0u64, "body")
+    let target = if body == NO_NODE { 0u64 } else { body }
+    dom_set_inner_html(mut doc, target, "<p id='x'>Hi</p><span>There</span>")
+    assert dom_find_by_id(doc, 0u64, "x") != NO_NODE
+    assert dom_text_content(doc, target) == "HiThere"
+    assert dom_inner_html(doc, target).contains("id=\"x\"")
+}
+
+// ---- CSS ----
+
+test "CSS color, length and selector parsing" {
+    let red = parse_color("#ff0000", ui.Color.srgb(0u8, 0u8, 0u8, 1.0))
+    assert red is .Some(c) && c.a == 1.0
+    let rgba = parse_color("rgba(0, 128, 255, 0.5)", ui.Color.srgb(0u8, 0u8, 0u8, 1.0))
+    assert rgba is .Some(c2) && c2.a == 0.5
+    assert parse_color("notacolor", ui.Color.srgb(0u8, 0u8, 0u8, 1.0)) is .None
+    match parse_length_px("16px", 16.0, 16.0) {
+        .Some(v) => assert v == 16.0
+        .None => assert false
+    }
+    match parse_length_px("2em", 10.0, 16.0) {
+        .Some(v) => assert v == 20.0
+        .None => assert false
+    }
+    match parse_length_px("2rem", 10.0, 16.0) {
+        .Some(v) => assert v == 32.0
+        .None => assert false
+    }
+    let sels = parse_selector_list("div.a, #main > p.x")
+    assert sels.len() == 2u64
+    assert parse_selector("p:hover") is .None
+}
+
+test "CSS selectors match tag, class, id, attribute and combinators; UA hides head" {
+    let doc = parse_html_document("<html><head><title>T</title></head><body><div id='main' class='wrap'><p class='lead'>Hi</p><span data-k='v'>S</span></div></body></html>")
+    assert query_selector_all(doc, 0u64, "div.wrap").len() == 1u64
+    assert query_selector_all(doc, 0u64, "#main > p.lead").len() == 1u64
+    assert query_selector_all(doc, 0u64, "div p").len() == 1u64
+    assert query_selector_all(doc, 0u64, "[data-k=v]").len() == 1u64
+    assert query_selector_all(doc, 0u64, "body > p").len() == 0u64
+    let head = dom_find_first_tag(doc, 0u64, "head")
+    let hs = compute_style(doc, head, ua_rules(), default_style(), false)
+    assert hs.display == 2u8
+}
+
+test "CSS cascade applies UA defaults, author rules, specificity and inline styles" {
+    let html = "<html><body><h1>Head</h1><p id='p1' class='lead'>Para</p></body></html>"
+    let doc = parse_html_document(html)
+    let rules: Vec<CssRule> = ua_rules()
+    let extra = parse_stylesheet("p { color: #00ff00; font-weight: bold; } .lead { color: #0000ff; } #p1 { font-size: 20px; }")
+    for r in move extra { rules.push(r) }
+    let h1 = dom_find_first_tag(doc, 0u64, "h1")
+    let p = dom_find_by_id(doc, 0u64, "p1")
+    let base = default_style()
+    let sh = compute_style(doc, h1, rules, base, false)
+    assert sh.font_px == 32.0
+    assert sh.weight >= 700u16
+    let sp = compute_style(doc, p, rules, base, false)
+    assert sp.color == ui.Color.srgb(0u8, 0u8, 255u8, 1.0)
+    assert sp.weight >= 700u16
+    assert sp.font_px == 20.0
+    dom_set_attr(mut doc, p, "style", "color: #ff0000 !important; font-size: 10px;")
+    let sp2 = compute_style(doc, p, rules, base, false)
+    assert sp2.color == ui.Color.srgb(255u8, 0u8, 0u8, 1.0)
+    assert sp2.font_px == 10.0
+}
+
+// ---- JavaScript ----
+
+test "JS runs arithmetic, loops, functions and sets document.title" {
+    let src = "function add(a, b) { return a + b; } var s = 0; for (var i = 0; i < 5; i++) { s += i; } document.title = 'sum=' + s + ' add=' + add(2, 3);"
+    let (doc, rt) = js_run_in("<html><head><title>x</title></head><body></body></html>", src)
+    assert dom_document_title(doc) == "sum=10 add=5"
+    assert rt.console.len() == 0u64
+}
+
+test "JS mutates DOM text, attributes, classes and inline styles" {
+    let src = "var el = document.getElementById('out'); el.textContent = 'Hi ' + (2 * 3); el.setAttribute('data-x', '1'); el.classList.add('on'); el.style.color = 'rgb(255, 0, 0)'; el.style.backgroundColor = '#112233';"
+    let (doc, rt) = js_run_in("<html><body><div id='out'>old</div></body></html>", src)
+    let el = dom_find_by_id(doc, 0u64, "out")
+    assert el != NO_NODE
+    assert dom_text_content(doc, el) == "Hi 6"
+    assert dom_attr_str(doc, el, "data-x") == "1"
+    assert dom_has_class(doc, el, "on")
+    assert dom_attr_str(doc, el, "style").contains("color: rgb(255, 0, 0)")
+    assert dom_attr_str(doc, el, "style").contains("background-color: #112233")
+    assert rt.console.len() == 0u64
+}
+
+test "JS arrays, arrow functions, string methods and reduce work" {
+    let src = "const xs = [1, 2, 3, 4]; const out = xs.map(x => x * 2).filter(x => x > 4).join('-'); const total = xs.reduce((a, b) => a + b, 0); document.title = out + ' / ' + total + ' / ' + ' AbC '.trim().toLowerCase();"
+    let (doc, rt) = js_run_in("<html><title></title><body></body></html>", src)
+    assert dom_document_title(doc) == "6-8 / 10 / abc"
+    assert rt.console.len() == 0u64
+}
+
+test "JS objects, methods, this and closures work" {
+    let src = "function make(n) { return function(x) { return n + x; }; } var counter = { n: 0, inc: function() { this.n++; return this.n; } }; var f = make(10); document.title = '' + counter.inc() + counter.inc() + ' ' + f(5);"
+    let (doc, rt) = js_run_in("<html><title></title><body></body></html>", src)
+    assert dom_document_title(doc) == "12 15"
+    assert rt.console.len() == 0u64
+}
+
+test "JS event listeners and inline onclick run on dispatch" {
+    let html = "<html><body><button id='b'>0</button><a id='a' href='/next' onclick=\"event.preventDefault();\">link</a></body></html>"
+    let src = "var b = document.getElementById('b'); var clicks = 0; b.addEventListener('click', function() { clicks++; this.textContent = 'clicked ' + clicks; });"
+    let (doc, rt) = js_run_in(html, src)
+    let b = dom_find_by_id(doc, 0u64, "b")
+    assert b != NO_NODE
+    assert js_node_has_click_handler(rt, doc, b)
+    let prevented: bool = js_dispatch_event(mut rt, mut doc, b, "click")
+    assert !prevented
+    assert dom_text_content(doc, b) == "clicked 1"
+    let a = dom_find_by_id(doc, 0u64, "a")
+    let stopped: bool = js_dispatch_event(mut rt, mut doc, a, "click")
+    assert stopped
+}
+
+test "JS creates elements, wraps innerHTML, and logs syntax errors" {
+    let src = "var d = document.createElement('div'); d.id = 'made'; d.className = 'card'; d.innerHTML = '<b>Bold</b> text'; document.body.appendChild(d); document.title = document.querySelectorAll('.card').length + ':' + document.getElementById('made').textContent;"
+    let (doc, rt) = js_run_in("<html><body></body></html>", src)
+    let made = dom_find_by_id(doc, 0u64, "made")
+    assert made != NO_NODE
+    assert dom_has_class(doc, made, "card")
+    assert dom_document_title(doc) == "1:Bold text"
+    let (doc2, rt2) = js_run_in("<html><body></body></html>", "var x = ;")
+    assert rt2.console.len() >= 1u64
+    assert rt2.console[0].contains("Uncaught")
+    assert doc2.nodes.len() > 0u64
+}
+
+test "JS JSON.stringify and Math helpers work" {
+    let src = "var o = { a: 1, b: [true, null, 'x'] }; document.title = JSON.stringify(o) + ' ' + Math.max(1, 5, 3) + ' ' + Math.floor(2.9) + ' ' + Math.round(2.5);"
+    let (doc, rt) = js_run_in("<html><title></title><body></body></html>", src)
+    assert dom_document_title(doc) == "{\"a\":1,\"b\":[true,null,\"x\"]} 5 2 3"
+    assert rt.console.len() == 0u64
+}
+
+// ---- Layout ----
+
+test "layout styles headings, hides display:none, keeps links clickable and wraps text" {
+    let s = layout_for("<html><body><h1>Big</h1><p class='hide'>gone</p><p id='lead'>Hello <a href='/next'>world</a> with enough words to fill more than one line when the text keeps going and going and going so wrapping has to happen at some point around the available width of the content area which is fairly wide but not infinite at all.</p><ul><li>Item</li></ul></body></html>", ".hide { display: none; } #lead { color: #00ff00; }")
+    let blocks = build_layout(s)
+    let text = blocks_text(blocks.clone())
+    assert text.contains("Big")
+    assert !text.contains("gone")
+    assert text.contains("world")
+    assert text.contains("• Item")
+    // Heading must use a larger font than body text.
+    let biggest: f32 = 0.0
+    for blk in blocks {
+        match blk.kind {
+            RenderBlockKind.Text { lines, .. } => {
+                for line in lines {
+                    for run in line.runs {
+                        if run.style.font_pt > biggest { biggest = run.style.font_pt }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert biggest > 20.0
+    // Link run carries a click node and its color came from the UA link rule.
+    let found_link: bool = false
+    let blocks2 = build_layout(s)
+    for blk in blocks2 {
+        match blk.kind {
+            RenderBlockKind.Text { lines, .. } => {
+                for line in lines {
+                    for run in line.runs {
+                        if run.style.click_node != NO_NODE {
+                            found_link = true
+                            assert run.text.contains("world")
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert found_link
+}
+
+test "layout places loaded images and placeholders" {
+    let s = layout_for("<html><body><img src='pic.png' alt='A pic'><img src='missing.png' alt='Missing'></body></html>", "")
+    let blocks0 = build_layout(s)
+    let text0 = blocks_text(blocks0)
+    assert text0.contains("[image")
+    // Loaded image entry with matching resolved URL.
+    s.images.push(StateImage { src: "https://example.test/pic.png", w: 100u32, h: 50u32, rgba: [] })
+    let blocks = build_layout(s)
+    let text = blocks_text(blocks.clone())
+    assert text.contains("[IMG https://example.test/pic.png]")
+    assert text.contains("[image: Missing]")
+}
+
+// ---- Page loading with the HTTP stub ----
+
+test "Go loads HTML, runs CSS and inline JS through the HTTP stub" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_get("/", 200u16, "<html><head><title>Home</title><style>p { color: #ff0000; }</style></head><body><h1>Hello</h1><p id='out'>orig</p><script>document.getElementById('out').textContent = 'Hi ' + (2 + 3);</script></body></html>")
+        let s = State {}
+        on_browser(mut s, .Go)
+        assert !s.error
+        assert s.title == "Home"
+        assert s.url == "https://example.com"
+        assert s.history.len() == 1u64
+        assert s.hist_pos == 0i64
+        let out = dom_find_by_id(s.dom, 0u64, "out")
+        assert dom_text_content(s.dom, out) == "Hi 5"
+        let st = compute_style(s.dom, out, s.rules, default_style(), false)
+        assert st.color == ui.Color.srgb(255u8, 0u8, 0u8, 1.0)
+    }
+}
+
+test "external CSS, JS and PNG images load through the HTTP stub" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_get("/", 200u16, "<html><head><title>T</title><link rel='stylesheet' href='/style.css'></head><body><h1 id='h'>Hello</h1><img src='/pic.png' alt='dot'><script src='/app.js'></script></body></html>")
+        http.ClientStubCtrl.on_get("/style.css", 200u16, "h1 { color: rgb(0, 128, 255); }")
+        http.ClientStubCtrl.on_get("/app.js", 200u16, "document.title = 'From ' + document.querySelector('h1').textContent;")
+        let px: Vec<u8> = []
+        for i in 0..4u64 { px.push(255u8); px.push(0u8); px.push(0u8); px.push(255u8) }
+        let png: Vec<u8> = image.png_encode(image.Image { w: 2u32, h: 2u32, pixels: px })?
+        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: "/pic.png" }, 200u16, move png)
+        let s = State {}
+        on_browser(mut s, .Go)
+        assert !s.error
+        assert s.title == "From Hello"
+        let h1 = dom_find_by_id(s.dom, 0u64, "h")
+        let st = compute_style(s.dom, h1, s.rules, default_style(), false)
+        assert st.color == ui.Color.srgb(0u8, 128u8, 255u8, 1.0)
+        assert s.images.len() == 1u64
+        assert !s.images[0].failed
+        assert s.images[0].w == 2u32 && s.images[0].h == 2u32
+        let blocks = build_layout(s)
+        assert blocks_text(blocks).contains("[IMG https://example.com/pic.png]")
+    }
+}
+
+test "clicking links and buttons navigates history and runs JS handlers" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_get("/", 200u16, "<html><title>Home</title><body><a id='l' href='/second'>go</a><button id='b'>0</button></body></html>")
+        http.ClientStubCtrl.on_get("/second", 200u16, "<html><title>Second</title><body><p>Two</p></body></html>")
+        let s = State {}
+        on_browser(mut s, .Go)
+        assert s.title == "Home"
+        // Without scripts, clicking the anchor navigates.
+        let l = dom_find_by_id(s.dom, 0u64, "l")
+        assert l != NO_NODE
+        on_browser(mut s, .Click(l))
+        assert s.url == "https://example.com/second"
+        assert s.title == "Second"
+        assert s.history.len() == 2u64
+        assert s.hist_pos == 1i64
+        on_browser(mut s, .Back)
+        assert s.hist_pos == 0i64
+        assert s.title == "Home"
+        on_browser(mut s, .Forward)
+        assert s.hist_pos == 1i64
+        assert s.title == "Second"
+    }
+}
+
+test "click handlers prevent navigation and mutate the DOM" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_get("/", 200u16, "<html><title>T</title><body><a id='a' href='/next'>link</a><button id='b'>0</button><script>document.getElementById('a').addEventListener('click', function(e){ e.preventDefault(); }); document.getElementById('b').addEventListener('click', function(){ this.textContent = 'clicked'; document.title = 'Changed'; });</script></body></html>")
+        let s = State {}
+        on_browser(mut s, .Go)
+        let a = dom_find_by_id(s.dom, 0u64, "a")
+        on_browser(mut s, .Click(a))
+        assert s.url == "https://example.com"
+        assert s.history.len() == 1u64
+        let b = dom_find_by_id(s.dom, 0u64, "b")
+        on_browser(mut s, .Click(b))
+        assert dom_text_content(s.dom, b) == "clicked"
+        assert s.title == "Changed"
+        assert s.history.len() == 1u64
+    }
+}
+
+test "failed requests render an error page" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        let s = State {}
+        s.address = "https://example.test/missing"
+        on_browser(mut s, .Go)
+        assert s.error
+        assert s.title == "Request failed"
+        assert s.url == "https://example.test/missing"
+        let text = blocks_text(build_layout(s))
+        assert text.contains("Request failed")
+        assert s.history.len() == 1u64
+    }
+}
+
+test "setTimeout callbacks run on JsTick after the clock advances" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_get("/", 200u16, "<html><title>Now</title><body><script>setTimeout(function(){ document.title = 'Later'; }, 50);</script></body></html>")
+        let s = State {}
+        on_browser(mut s, .Go)
+        assert s.title == "Now"
+        assert s.js.timers.len() == 1u64
+        on_browser(mut s, .JsTick)
+        assert s.title == "Now"
+        std.sys.Clock.Test.advance(std.time.nanos(60_000_000))
+        on_browser(mut s, .JsTick)
+        assert s.title == "Later"
+    }
+}

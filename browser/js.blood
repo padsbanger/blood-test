@@ -1,0 +1,2013 @@
+/// A small JavaScript engine: lexer, parser, AST, evaluator, runtime values and timers.
+/// Property/method bindings to the DOM live in jsdom.blood.
+namespace browser
+
+@derive(Eq, Show)
+pub struct JsError {
+    pub msg: str
+}
+
+// ---- Values ----
+
+pub const V_UNDEF: u8 = 0u8
+pub const V_NULL: u8 = 1u8
+pub const V_BOOL: u8 = 2u8
+pub const V_NUM: u8 = 3u8
+pub const V_STR: u8 = 4u8
+pub const V_OBJ: u8 = 5u8
+
+pub struct JsValue {
+    pub kind: u8 = 0u8
+    pub num: f64 = 0.0
+    pub text: str = ""
+    pub obj: u64 = 0u64
+}
+
+pub fn js_undef() -> JsValue { JsValue {} }
+pub fn js_null() -> JsValue { JsValue { kind: V_NULL } }
+pub fn js_bool(b: bool) -> JsValue { JsValue { kind: V_BOOL, num: if b { 1.0 } else { 0.0 } } }
+pub fn js_num(n: f64) -> JsValue { JsValue { kind: V_NUM, num: n } }
+pub fn js_str(s: str) -> JsValue { JsValue { kind: V_STR, text: s.clone() } }
+pub fn js_obj(id: u64) -> JsValue { JsValue { kind: V_OBJ, obj: id } }
+
+pub fn js_is_truthy(v: JsValue) -> bool {
+    if v.kind == V_BOOL { return v.num != 0.0 }
+    if v.kind == V_NUM { return v.num != 0.0 && v.num == v.num }
+    if v.kind == V_STR { return v.text.len() > 0u64 }
+    if v.kind == V_OBJ { return true }
+    false
+}
+
+pub fn js_is_nullish(v: JsValue) -> bool {
+    v.kind == V_UNDEF || v.kind == V_NULL
+}
+
+pub fn js_same_value(a: JsValue, b: JsValue) -> bool {
+    if a.kind != b.kind { return false }
+    if a.kind == V_UNDEF || a.kind == V_NULL { return true }
+    if a.kind == V_BOOL || a.kind == V_NUM { return a.num == b.num }
+    if a.kind == V_STR { return a.text == b.text }
+    if a.kind == V_OBJ { return a.obj == b.obj }
+    false
+}
+
+// ---- Objects ----
+
+pub const OBJ_PLAIN: u8 = 0u8
+pub const OBJ_ARRAY: u8 = 1u8
+pub const OBJ_FUNC: u8 = 2u8
+pub const OBJ_NATIVE: u8 = 3u8
+pub const OBJ_ELEMENT: u8 = 4u8
+pub const OBJ_DOCUMENT: u8 = 5u8
+pub const OBJ_LOCATION: u8 = 6u8
+pub const OBJ_STYLE: u8 = 7u8
+pub const OBJ_CLASSLIST: u8 = 8u8
+pub const OBJ_CONSOLE: u8 = 9u8
+pub const OBJ_MATH: u8 = 10u8
+pub const OBJ_JSON: u8 = 11u8
+pub const OBJ_WINDOW: u8 = 12u8
+pub const OBJ_NAVIGATOR: u8 = 13u8
+pub const OBJ_EVENT: u8 = 14u8
+
+pub const NAT_ALERT: u32 = 1u32
+pub const NAT_SET_TIMEOUT: u32 = 2u32
+pub const NAT_CLEAR_TIMEOUT: u32 = 3u32
+pub const NAT_SET_INTERVAL: u32 = 4u32
+pub const NAT_CLEAR_INTERVAL: u32 = 5u32
+pub const NAT_PARSE_INT: u32 = 6u32
+pub const NAT_PARSE_FLOAT: u32 = 7u32
+pub const NAT_IS_NAN: u32 = 8u32
+pub const NAT_STRING: u32 = 9u32
+pub const NAT_NUMBER: u32 = 10u32
+pub const NAT_BOOLEAN: u32 = 11u32
+pub const NAT_ARRAY: u32 = 12u32
+pub const NAT_OBJECT: u32 = 13u32
+pub const NAT_REQUEST_ANIM: u32 = 14u32
+pub const NAT_CONSOLE_LOG: u32 = 15u32
+pub const NAT_EVENT_PREVENT: u32 = 16u32
+pub const NAT_CONFIRM: u32 = 17u32
+pub const NAT_PROMPT: u32 = 18u32
+
+pub struct JsProp {
+    pub name: str
+    pub value: JsValue
+}
+
+pub struct JsObj {
+    pub kind: u8 = 0u8
+    pub props: Vec<JsProp> = []
+    pub array: Vec<JsValue> = []
+    pub func: u64 = 0u64
+    pub env: u64 = 0u64
+    pub native_id: u32 = 0u32
+    pub node: u64 = 0u64
+    pub event_ix: u64 = 0u64
+}
+
+pub struct JsBinding {
+    pub name: str
+    pub value: JsValue
+    pub is_const: bool = false
+}
+
+pub struct JsEnv {
+    pub parent: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    pub vars: Vec<JsBinding> = []
+}
+
+pub struct JsListener {
+    pub node: u64
+    pub event: str
+    pub handler: JsValue
+    pub inline_handler: bool = false
+}
+
+pub struct JsTimer {
+    pub id: u64
+    pub due_ns: u64
+    pub interval_ns: u64 = 0u64
+    pub handler: JsValue
+    pub cancelled: bool = false
+}
+
+pub struct JsRuntime {
+    pub code: JsCode = JsCode {}
+    pub envs: Vec<JsEnv> = []
+    pub objs: Vec<JsObj> = []
+    pub dom_refs: Vec<u64> = []
+    pub listeners: Vec<JsListener> = []
+    pub timers: Vec<JsTimer> = []
+    pub console: Vec<str> = []
+    pub events: Vec<bool> = []
+    pub next_timer: u64 = 1u64
+    pub global_env: u64 = 0u64
+    pub window_obj: u64 = 0u64
+    pub doc_obj: u64 = 0u64
+    pub console_obj: u64 = 0u64
+    pub math_obj: u64 = 0u64
+    pub json_obj: u64 = 0u64
+    pub location_obj: u64 = 0u64
+    pub navigator_obj: u64 = 0u64
+    pub cur_this: JsValue = JsValue {}
+    pub base_url: str = ""
+    pub now_ns: u64 = 0u64
+    pub rng: u64 = 0x2545f4914f6cdd1du64
+    pub pending_nav: str = ""
+    pub steps: u64 = 0u64
+    pub max_steps: u64 = 800_000u64
+    pub call_depth: u64 = 0u64
+}
+
+pub const JS_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// ---- AST ----
+
+pub struct ObjInit {
+    pub key: str
+    pub expr: u64
+}
+
+pub enum JsExprKind {
+    ENum(f64)
+    EStr(str)
+    EBool(bool)
+    ENull
+    EUndef
+    EIdent(str)
+    EThis
+    EArray(Vec<u64>)
+    EObject(Vec<ObjInit>)
+    EFunc(u64)
+    EMember(u64, str)
+    EIndex(u64, u64)
+    ECall(u64, Vec<u64>)
+    ENew(u64, Vec<u64>)
+    EUnary(u8, u64)
+    EBinary(u8, u64, u64)
+    ELogical(u8, u64, u64)
+    EAssign(u8, u64, u64)
+    EUpdate(u8, bool, u64)
+    ECond(u64, u64, u64)
+}
+
+pub struct JsExpr {
+    pub kind: JsExprKind
+}
+
+pub enum JsStmtKind {
+    SEmpty
+    SExpr(u64)
+    SVar(u8, str, u64)
+    SFuncDecl(str, u64)
+    SBlock(Vec<u64>)
+    SIf(u64, u64, u64)
+    SWhile(u64, u64)
+    SDoWhile(u64, u64)
+    SFor(u64, u64, u64, u64)
+    SReturn(u64)
+    SBreak
+    SContinue
+    SThrow(u64)
+}
+
+pub struct JsStmt {
+    pub kind: JsStmtKind
+}
+
+pub struct JsFunc {
+    pub name: str = ""
+    pub params: Vec<str> = []
+    pub body: u64 = 0u64
+    pub arrow: bool = false
+}
+
+pub struct JsCode {
+    pub exprs: Vec<JsExpr> = []
+    pub stmts: Vec<JsStmt> = []
+    pub funcs: Vec<JsFunc> = []
+}
+
+// ---- Tokenizer ----
+
+const TK_EOF: u8 = 0u8
+const TK_NUM: u8 = 1u8
+const TK_STR: u8 = 2u8
+const TK_IDENT: u8 = 3u8
+const TK_PUNCT: u8 = 4u8
+
+struct Tok {
+    pub kind: u8 = 0u8
+    pub num: f64 = 0.0
+    pub text: str = ""
+}
+
+priv fn tok_err(msg: str) -> JsError {
+    JsError { msg: msg.clone() }
+}
+
+priv fn is_js_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8
+}
+
+priv fn is_js_ident_char(b: u8) -> bool {
+    is_js_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_js_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn js_hex(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { b - 48u8 }
+    else if b >= 65u8 && b <= 70u8 { b - 55u8 }
+    else if b >= 97u8 && b <= 102u8 { b - 87u8 }
+    else { 255u8 }
+}
+
+pub fn js_tokenize(src: str) -> Vec<Tok> fails { JsError } {
+    let out: Vec<Tok> = Vec.with_capacity(64u64)
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8 {
+            i += 1u64
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 47u8 {
+            while i < n && src.byte(i) != 10u8 { i += 1u64 }
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 42u8 {
+            let end: u64 = match std.text.find_sub_in(src, i + 2u64, n, "*/") {
+                .Some(k) => k + 2u64,
+                .None => n,
+            }
+            i = end
+            continue
+        }
+        if is_js_ident_start(b) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && is_js_ident_char(src.byte(i)) { i += 1u64 }
+            out.push(Tok { kind: TK_IDENT, text: src[start..i].clone() })
+            continue
+        }
+        if is_js_digit(b) || (b == 46u8 && i + 1u64 < n && is_js_digit(src.byte(i + 1u64))) {
+            let start: u64 = i
+            if b == 48u8 && i + 1u64 < n && (src.byte(i + 1u64) == 120u8 || src.byte(i + 1u64) == 88u8) {
+                i += 2u64
+                let hstart: u64 = i
+                while i < n && js_hex(src.byte(i)) != 255u8 { i += 1u64 }
+                if i == hstart { fail tok_err("bad hex number") }
+                let v: f64 = 0.0
+                let j: u64 = hstart
+                while j < i {
+                    v = v * 16.0 + js_hex(src.byte(j)).to_f64()
+                    j += 1u64
+                }
+                out.push(Tok { kind: TK_NUM, num: v })
+                continue
+            }
+            while i < n && is_js_digit(src.byte(i)) { i += 1u64 }
+            if i < n && src.byte(i) == 46u8 {
+                i += 1u64
+                while i < n && is_js_digit(src.byte(i)) { i += 1u64 }
+            }
+            if i < n && (src.byte(i) == 101u8 || src.byte(i) == 69u8) {
+                i += 1u64
+                if i < n && (src.byte(i) == 43u8 || src.byte(i) == 45u8) { i += 1u64 }
+                let estart: u64 = i
+                while i < n && is_js_digit(src.byte(i)) { i += 1u64 }
+                if i == estart { fail tok_err("bad exponent") }
+            }
+            let txt: str = src[start..i].clone()
+            let v: f64 = try {
+                std.num.parse_f64(txt)?
+            } catch {
+                std.Malformed { .. } => fail tok_err("bad number"),
+            }
+            out.push(Tok { kind: TK_NUM, num: v })
+            continue
+        }
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            let quote: u8 = b
+            i += 1u64
+            let sb = std.text.Builder.with_capacity(32u64)
+            let closed: bool = false
+            while i < n {
+                let c: u8 = src.byte(i)
+                if c == quote {
+                    i += 1u64
+                    closed = true
+                    break
+                }
+                let e: u64 = i + 1u64
+                if c == 92u8 && i + 1u64 < n {
+                    let esc: u8 = src.byte(i + 1u64)
+                    if esc == 110u8 { sb.push_byte(10u8); i += 2u64; continue }
+                    if esc == 116u8 { sb.push_byte(9u8); i += 2u64; continue }
+                    if esc == 114u8 { sb.push_byte(13u8); i += 2u64; continue }
+                    if esc == 98u8 { sb.push_byte(8u8); i += 2u64; continue }
+                    if esc == 102u8 { sb.push_byte(12u8); i += 2u64; continue }
+                    if esc == 118u8 { sb.push_byte(11u8); i += 2u64; continue }
+                    if esc == 48u8 { sb.push_byte(0u8); i += 2u64; continue }
+                    if esc == 92u8 { sb.push_byte(92u8); i += 2u64; continue }
+                    if esc == 34u8 { sb.push_byte(34u8); i += 2u64; continue }
+                    if esc == 39u8 { sb.push_byte(39u8); i += 2u64; continue }
+                    if esc == 96u8 { sb.push_byte(96u8); i += 2u64; continue }
+                    if esc == 10u8 { i += 2u64; continue }
+                    if esc == 120u8 && i + 3u64 < n {
+                        let h1: u8 = js_hex(src.byte(i + 2u64))
+                        let h2: u8 = js_hex(src.byte(i + 3u64))
+                        if h1 != 255u8 && h2 != 255u8 {
+                            let _ = sb.push_scalar((h1.to_u32() * 16u32 + h2.to_u32()))
+                            i += 4u64
+                            continue
+                        }
+                    }
+                    if esc == 117u8 && i + 5u64 < n {
+                        let cp: u32 = 0u32
+                        let ok: bool = true
+                        let j: u64 = 0u64
+                        while j < 4u64 {
+                            let h: u8 = js_hex(src.byte(i + 2u64 + j))
+                            if h == 255u8 {
+                                ok = false
+                                break
+                            }
+                            cp = cp * 16u32 + h.to_u32()
+                            j += 1u64
+                        }
+                        if ok {
+                            let _ = sb.push_scalar(cp)
+                            i += 6u64
+                            continue
+                        }
+                    }
+                    // Unknown escape: keep the escaped byte.
+                    let ch_end: u64 = if esc >= 128u8 {
+                        let sl: u64 = std.text.scalar_len(esc)
+                        if i + 1u64 + sl <= n { i + 1u64 + sl } else { n }
+                    } else { i + 2u64 }
+                    sb.push_str(src[i + 1u64..ch_end])
+                    i = ch_end
+                    continue
+                }
+                if c >= 128u8 {
+                    let sl: u64 = std.text.scalar_len(c)
+                    let ce: u64 = if i + sl <= n { i + sl } else { n }
+                    sb.push_str(src[i..ce])
+                    i = ce
+                    continue
+                }
+                if c == 10u8 && quote != 96u8 { fail tok_err("unterminated string") }
+                sb.push_byte(c)
+                i = e
+            }
+            if !closed { fail tok_err("unterminated string") }
+            out.push(Tok { kind: TK_STR, text: sb.finish() })
+            continue
+        }
+        // Punctuators, longest match first.
+        let p3: bool = i + 2u64 < n
+        if p3 {
+            let t3: str = src[i..i + 3u64].clone()
+            if t3 == "===" || t3 == "!==" || t3 == ">>>" {
+                out.push(Tok { kind: TK_PUNCT, text: t3 })
+                i += 3u64
+                continue
+            }
+        }
+        let p2: bool = i + 1u64 < n
+        if p2 {
+            let t2: str = src[i..i + 2u64].clone()
+            if t2 == "==" || t2 == "!=" || t2 == "<=" || t2 == ">=" || t2 == "&&" || t2 == "||"
+                || t2 == "++" || t2 == "--" || t2 == "+=" || t2 == "-=" || t2 == "*=" || t2 == "/="
+                || t2 == "%=" || t2 == "=>" || t2 == "**" || t2 == "<<" || t2 == ">>" {
+                out.push(Tok { kind: TK_PUNCT, text: t2 })
+                i += 2u64
+                continue
+            }
+        }
+        if (b >= 33u8 && b <= 126u8) && b != 34u8 && b != 39u8 && b != 96u8 && b != 92u8 {
+            out.push(Tok { kind: TK_PUNCT, text: src[i..i + 1u64].clone() })
+            i += 1u64
+            continue
+        }
+        fail tok_err("unexpected character in script")
+    }
+    out.push(Tok { kind: TK_EOF })
+    out
+}
+
+// ---- Parser ----
+
+struct Parser {
+    pub toks: Vec<Tok> = []
+    pub pos: u64 = 0u64
+}
+
+priv fn pcur(p: Parser) -> Tok {
+    if p.pos < p.toks.len() { p.toks[p.pos].clone() } else { Tok {} }
+}
+
+priv fn pat_punct(p: Parser, text: str) -> bool {
+    let t: Tok = pcur(p)
+    t.kind == TK_PUNCT && t.text == text
+}
+
+priv fn pat_ident(p: Parser, text: str) -> bool {
+    let t: Tok = pcur(p)
+    t.kind == TK_IDENT && t.text == text
+}
+
+priv fn padvance(mut p: Parser) {
+    if p.pos + 1u64 < p.toks.len() { p.pos += 1u64 }
+}
+
+priv fn pexpect_punct(mut p: Parser, text: str) fails { JsError } {
+    if !pat_punct(p, text) {
+        fail JsError { msg: "expected '${text}'" }
+    }
+    padvance(mut p)
+}
+
+priv fn pexpect_ident(mut p: Parser) -> str fails { JsError } {
+    let t: Tok = pcur(p)
+    if t.kind != TK_IDENT {
+        fail JsError { msg: "expected identifier" }
+    }
+    padvance(mut p)
+    t.text
+}
+
+priv fn push_expr(mut code: JsCode, kind: JsExprKind) -> u64 {
+    code.exprs.push(JsExpr { kind: kind.clone() })
+    code.exprs.len() - 1u64
+}
+
+priv fn push_stmt(mut code: JsCode, kind: JsStmtKind) -> u64 {
+    code.stmts.push(JsStmt { kind: kind.clone() })
+    code.stmts.len() - 1u64
+}
+
+priv fn push_func(mut code: JsCode, name: str, params: Vec<str>, body: u64, arrow: bool) -> u64 {
+    code.funcs.push(JsFunc { name: name.clone(), params: params.clone(), body: body, arrow: arrow })
+    code.funcs.len() - 1u64
+}
+
+priv fn assign_op_code(op: str) -> i64 {
+    if op == "=" { 0i64 }
+    else if op == "+=" { 1i64 }
+    else if op == "-=" { 2i64 }
+    else if op == "*=" { 3i64 }
+    else if op == "/=" { 4i64 }
+    else if op == "%=" { 5i64 }
+    else { -1i64 }
+}
+
+priv fn bin_prec(op: str) -> u8 {
+    if op == "||" { 1u8 }
+    else if op == "&&" { 2u8 }
+    else if op == "|" { 3u8 }
+    else if op == "^" { 4u8 }
+    else if op == "&" { 5u8 }
+    else if op == "==" || op == "!=" || op == "===" || op == "!==" { 6u8 }
+    else if op == "<" || op == "<=" || op == ">" || op == ">=" { 7u8 }
+    else if op == "+" || op == "-" { 8u8 }
+    else if op == "*" || op == "/" || op == "%" { 9u8 }
+    else { 0u8 }
+}
+
+priv fn bin_op_code(op: str) -> u8 {
+    if op == "+" { 1u8 }
+    else if op == "-" { 2u8 }
+    else if op == "*" { 3u8 }
+    else if op == "/" { 4u8 }
+    else if op == "%" { 5u8 }
+    else if op == "==" { 6u8 }
+    else if op == "!=" { 7u8 }
+    else if op == "===" { 8u8 }
+    else if op == "!==" { 9u8 }
+    else if op == "<" { 10u8 }
+    else if op == "<=" { 11u8 }
+    else if op == ">" { 12u8 }
+    else if op == ">=" { 13u8 }
+    else if op == "&" { 14u8 }
+    else if op == "|" { 15u8 }
+    else if op == "^" { 16u8 }
+    else { 0u8 }
+}
+
+priv fn parse_program_into(mut p: Parser, mut code: JsCode) -> Vec<u64> fails { JsError } {
+    let out: Vec<u64> = Vec.new()
+    while pcur(p).kind != TK_EOF {
+        let s: u64 = parse_stmt(mut p, mut code)?
+        out.push(s)
+    }
+    out
+}
+
+priv fn parse_block(mut p: Parser, mut code: JsCode) -> u64 fails { JsError } {
+    pexpect_punct(mut p, "{")?
+    let stmts: Vec<u64> = Vec.new()
+    while !pat_punct(p, "}") {
+        if pcur(p).kind == TK_EOF { fail JsError { msg: "unterminated block" } }
+        stmts.push(parse_stmt(mut p, mut code)?)
+    }
+    padvance(mut p)
+    push_stmt(mut code, JsStmtKind.SBlock(stmts))
+}
+
+priv fn parse_params(mut p: Parser) -> Vec<str> fails { JsError } {
+    pexpect_punct(mut p, "(")?
+    let params: Vec<str> = Vec.new()
+    while !pat_punct(p, ")") {
+        if pcur(p).kind == TK_EOF { fail JsError { msg: "unterminated parameter list" } }
+        params.push(pexpect_ident(mut p)?)
+        if pat_punct(p, ",") {
+            padvance(mut p)
+        } else if !pat_punct(p, ")") {
+            fail JsError { msg: "expected ',' or ')' in parameters" }
+        }
+    }
+    padvance(mut p)
+    params
+}
+
+priv fn parse_args(mut p: Parser, mut code: JsCode) -> Vec<u64> fails { JsError } {
+    pexpect_punct(mut p, "(")?
+    let args: Vec<u64> = Vec.new()
+    while !pat_punct(p, ")") {
+        if pcur(p).kind == TK_EOF { fail JsError { msg: "unterminated call arguments" } }
+        args.push(parse_assign(mut p, mut code)?)
+        if pat_punct(p, ",") {
+            padvance(mut p)
+        } else if !pat_punct(p, ")") {
+            fail JsError { msg: "expected ',' or ')' in arguments" }
+        }
+    }
+    padvance(mut p)
+    args
+}
+
+priv fn parse_arrow_body(mut p: Parser, mut code: JsCode) -> u64 fails { JsError } {
+    if pat_punct(p, "{") {
+        return parse_block(mut p, mut code)?
+    }
+    let e: u64 = parse_assign(mut p, mut code)?
+    push_stmt(mut code, JsStmtKind.SReturn(e))
+}
+
+/// Scans `(a, b) =>` from p without mutating it; returns the params and the position after `=>`.
+priv fn scan_arrow_params(p: Parser) -> Option<(Vec<str>, u64)> {
+    let toks: Vec<Tok> = p.toks.clone()
+    let n: u64 = toks.len()
+    let i: u64 = p.pos
+    if i >= n || toks[i].kind != TK_PUNCT || toks[i].text != "(" { return .None }
+    i += 1u64
+    let params: Vec<str> = Vec.new()
+    if i < n && toks[i].kind == TK_PUNCT && toks[i].text == ")" {
+        i += 1u64
+        if i < n && toks[i].kind == TK_PUNCT && toks[i].text == "=>" {
+            return .Some((params, i + 1u64))
+        }
+        return .None
+    }
+    while i < n {
+        if toks[i].kind != TK_IDENT { return .None }
+        params.push(toks[i].text.clone())
+        i += 1u64
+        if i < n && toks[i].kind == TK_PUNCT && toks[i].text == "," {
+            i += 1u64
+            continue
+        }
+        if i < n && toks[i].kind == TK_PUNCT && toks[i].text == ")" {
+            i += 1u64
+            if i < n && toks[i].kind == TK_PUNCT && toks[i].text == "=>" {
+                return .Some((params, i + 1u64))
+            }
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn parse_primary(mut p: Parser, mut code: JsCode) -> u64 fails { JsError } {
+    let t: Tok = pcur(p)
+    if t.kind == TK_NUM {
+        padvance(mut p)
+        return push_expr(mut code, JsExprKind.ENum(t.num))
+    }
+    if t.kind == TK_STR {
+        padvance(mut p)
+        return push_expr(mut code, JsExprKind.EStr(t.text))
+    }
+    if t.kind == TK_IDENT {
+        if t.text == "true" { padvance(mut p); return push_expr(mut code, JsExprKind.EBool(true)) }
+        if t.text == "false" { padvance(mut p); return push_expr(mut code, JsExprKind.EBool(false)) }
+        if t.text == "null" { padvance(mut p); return push_expr(mut code, JsExprKind.ENull) }
+        if t.text == "undefined" { padvance(mut p); return push_expr(mut code, JsExprKind.EUndef) }
+        if t.text == "this" { padvance(mut p); return push_expr(mut code, JsExprKind.EThis) }
+        if t.text == "function" {
+            padvance(mut p)
+            let name: str = ""
+            if pcur(p).kind == TK_IDENT { name = pexpect_ident(mut p)? }
+            let params: Vec<str> = parse_params(mut p)?
+            let body: u64 = parse_block(mut p, mut code)?
+            let fid: u64 = push_func(mut code, name, params, body, false)
+            return push_expr(mut code, JsExprKind.EFunc(fid))
+        }
+        // Single-parameter arrow function: `x => ...`
+        if p.pos + 1u64 < p.toks.len() && p.toks[p.pos + 1u64].kind == TK_PUNCT && p.toks[p.pos + 1u64].text == "=>" {
+            let name: str = t.text.clone()
+            padvance(mut p)
+            padvance(mut p)
+            let params: Vec<str> = Vec.new()
+            params.push(name)
+            let body: u64 = parse_arrow_body(mut p, mut code)?
+            let fid: u64 = push_func(mut code, "", params, body, true)
+            return push_expr(mut code, JsExprKind.EFunc(fid))
+        }
+        padvance(mut p)
+        return push_expr(mut code, JsExprKind.EIdent(t.text))
+    }
+    if t.kind == TK_PUNCT {
+        if t.text == "(" {
+            match scan_arrow_params(p) {
+                .Some((params, next_pos)) => {
+                    p.pos = next_pos
+                    let body: u64 = parse_arrow_body(mut p, mut code)?
+                    let fid: u64 = push_func(mut code, "", params, body, true)
+                    return push_expr(mut code, JsExprKind.EFunc(fid))
+                }
+                .None => {
+                    padvance(mut p)
+                    let inner: u64 = parse_assign(mut p, mut code)?
+                    pexpect_punct(mut p, ")")?
+                    return inner
+                }
+            }
+        }
+        if t.text == "[" {
+            padvance(mut p)
+            let elems: Vec<u64> = Vec.new()
+            while !pat_punct(p, "]") {
+                if pcur(p).kind == TK_EOF { fail JsError { msg: "unterminated array literal" } }
+                if pat_punct(p, ",") {
+                    elems.push(push_expr(mut code, JsExprKind.EUndef))
+                    padvance(mut p)
+                    continue
+                }
+                elems.push(parse_assign(mut p, mut code)?)
+                if pat_punct(p, ",") { padvance(mut p) }
+                else if !pat_punct(p, "]") { fail JsError { msg: "expected ',' or ']' in array" } }
+            }
+            padvance(mut p)
+            return push_expr(mut code, JsExprKind.EArray(elems))
+        }
+        if t.text == "{" {
+            padvance(mut p)
+            let inits: Vec<ObjInit> = Vec.new()
+            while !pat_punct(p, "}") {
+                if pcur(p).kind == TK_EOF { fail JsError { msg: "unterminated object literal" } }
+                let kt: Tok = pcur(p)
+                let key: str = ""
+                if kt.kind == TK_IDENT || kt.kind == TK_STR {
+                    key = kt.text.clone()
+                    padvance(mut p)
+                } else if kt.kind == TK_NUM {
+                    key = js_num_to_str(kt.num)
+                    padvance(mut p)
+                } else {
+                    fail JsError { msg: "expected property name" }
+                }
+                let val: u64 = 0u64
+                if pat_punct(p, ":") {
+                    padvance(mut p)
+                    val = parse_assign(mut p, mut code)?
+                } else {
+                    val = push_expr(mut code, JsExprKind.EIdent(key.clone()))
+                }
+                inits.push(ObjInit { key: key, expr: val })
+                if pat_punct(p, ",") {
+                    padvance(mut p)
+                } else if !pat_punct(p, "}") {
+                    fail JsError { msg: "expected ',' or '}' in object literal" }
+                }
+            }
+            padvance(mut p)
+            return push_expr(mut code, JsExprKind.EObject(inits))
+        }
+    }
+    fail JsError { msg: "unexpected token in expression" }
+}
+
+priv fn parse_postfix_on(mut p: Parser, mut code: JsCode, base: u64) -> u64 fails { JsError } {
+    let expr: u64 = base
+    while true {
+        if pat_punct(p, ".") {
+            padvance(mut p)
+            let name: str = pexpect_ident(mut p)?
+            expr = push_expr(mut code, JsExprKind.EMember(expr, name))
+        } else if pat_punct(p, "[") {
+            padvance(mut p)
+            let idx: u64 = parse_assign(mut p, mut code)?
+            pexpect_punct(mut p, "]")?
+            expr = push_expr(mut code, JsExprKind.EIndex(expr, idx))
+        } else if pat_punct(p, "(") {
+            let args: Vec<u64> = parse_args(mut p, mut code)?
+            expr = push_expr(mut code, JsExprKind.ECall(expr, args))
+        } else if pat_punct(p, "++") {
+            padvance(mut p)
+            expr = push_expr(mut code, JsExprKind.EUpdate(0u8, false, expr))
+        } else if pat_punct(p, "--") {
+            padvance(mut p)
+            expr = push_expr(mut code, JsExprKind.EUpdate(1u8, false, expr))
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+priv fn parse_new(mut p: Parser, mut code: JsCode) -> u64 fails { JsError } {
+    padvance(mut p)
+    let callee0: u64 = parse_primary(mut p, mut code)?
+    let callee: u64 = callee0
+    // Allow member chains like `new a.b.C(...)` without eating a call as a call.
+    while pat_punct(p, ".") {
+        padvance(mut p)
+        let name: str = pexpect_ident(mut p)?
+        let e: u64 = push_expr(mut code, JsExprKind.EMember(callee, name))
+        callee = e
+    }
+    let args: Vec<u64> = Vec.new()
+    if pat_punct(p, "(") {
+        let got: Vec<u64> = parse_args(mut p, mut code)?
+        for i in 0..got.len() { args.push(got[i]) }
+    }
+    let e: u64 = push_expr(mut code, JsExprKind.ENew(callee, args))
+    parse_postfix_on(mut p, mut code, e)?
+}
+
+priv fn parse_unary(mut p: Parser, mut code: JsCode) -> u64 fails { JsError } {
+    if pat_punct(p, "!") {
+        padvance(mut p)
+        let e: u64 = parse_unary(mut p, mut code)?
+        return push_expr(mut code, JsExprKind.EUnary(1u8, e))
+    }
+    if pat_punct(p, "-") {
+        padvance(mut p)
+        let e: u64 = parse_unary(mut p, mut code)?
+        return push_expr(mut code, JsExprKind.EUnary(2u8, e))
+    }
+    if pat_punct(p, "+") {
+        padvance(mut p)
+        let e: u64 = parse_unary(mut p, mut code)?
+        return push_expr(mut code, JsExprKind.EUnary(3u8, e))
+    }
+    if pat_punct(p, "~") {
+        padvance(mut p)
+        let e: u64 = parse_unary(mut p, mut code)?
+        return push_expr(mut code, JsExprKind.EUnary(4u8, e))
+    }
+    if pat_punct(p, "++") {
+        padvance(mut p)
+        let e: u64 = parse_unary(mut p, mut code)?
+        return push_expr(mut code, JsExprKind.EUpdate(0u8, true, e))
+    }
+    if pat_punct(p, "--") {
+        padvance(mut p)
+        let e: u64 = parse_unary(mut p, mut code)?
+        return push_expr(mut code, JsExprKind.EUpdate(1u8, true, e))
+    }
+    if pat_ident(p, "typeof") {
+        padvance(mut p)
+        let e: u64 = parse_unary(mut p, mut code)?
+        return push_expr(mut code, JsExprKind.EUnary(5u8, e))
+    }
+    if pat_ident(p, "void") {
+        padvance(mut p)
+        let e: u64 = parse_unary(mut p, mut code)?
+        return push_expr(mut code, JsExprKind.EUnary(6u8, e))
+    }
+    if pat_ident(p, "new") {
+        return parse_new(mut p, mut code)?
+    }
+    let prim: u64 = parse_primary(mut p, mut code)?
+    parse_postfix_on(mut p, mut code, prim)?
+}
+
+priv fn parse_binary(mut p: Parser, mut code: JsCode, min_prec: u8) -> u64 fails { JsError } {
+    let left0: u64 = parse_unary(mut p, mut code)?
+    let left: u64 = left0
+    while pcur(p).kind == TK_PUNCT {
+        let op: str = pcur(p).text
+        let prec: u8 = bin_prec(op)
+        if prec == 0u8 || prec < min_prec { break }
+        padvance(mut p)
+        let right: u64 = parse_binary(mut p, mut code, prec + 1u8)?
+        if op == "&&" || op == "||" {
+            let lc: u8 = if op == "&&" { 0u8 } else { 1u8 }
+            left = push_expr(mut code, JsExprKind.ELogical(lc, left, right))
+        } else {
+            let oc: u8 = bin_op_code(op)
+            left = push_expr(mut code, JsExprKind.EBinary(oc, left, right))
+        }
+    }
+    left
+}
+
+priv fn parse_cond(mut p: Parser, mut code: JsCode) -> u64 fails { JsError } {
+    let cond: u64 = parse_binary(mut p, mut code, 1u8)?
+    if pat_punct(p, "?") {
+        padvance(mut p)
+        let a: u64 = parse_assign(mut p, mut code)?
+        pexpect_punct(mut p, ":")?
+        let b: u64 = parse_assign(mut p, mut code)?
+        return push_expr(mut code, JsExprKind.ECond(cond, a, b))
+    }
+    cond
+}
+
+priv fn parse_assign(mut p: Parser, mut code: JsCode) -> u64 fails { JsError } {
+    let left: u64 = parse_cond(mut p, mut code)?
+    if pcur(p).kind == TK_PUNCT {
+        let op: str = pcur(p).text
+        let code_op: i64 = assign_op_code(op)
+        if code_op >= 0i64 {
+            padvance(mut p)
+            let right: u64 = parse_assign(mut p, mut code)?
+            return push_expr(mut code, JsExprKind.EAssign(code_op.to_u8(), left, right))
+        }
+    }
+    left
+}
+
+priv fn parse_var_stmt(mut p: Parser, mut code: JsCode, consume_semi: bool) -> u64 fails { JsError } {
+    let kw: str = pcur(p).text
+    padvance(mut p)
+    let dkind: u8 = if kw == "var" { 0u8 } else if kw == "let" { 1u8 } else { 2u8 }
+    let decls: Vec<u64> = Vec.new()
+    while true {
+        let name: str = pexpect_ident(mut p)?
+        let init: u64 = JS_NONE
+        if pat_punct(p, "=") {
+            padvance(mut p)
+            init = parse_assign(mut p, mut code)?
+        }
+        decls.push(push_stmt(mut code, JsStmtKind.SVar(dkind, name, init)))
+        if pat_punct(p, ",") {
+            padvance(mut p)
+            continue
+        }
+        break
+    }
+    if consume_semi {
+        if pat_punct(p, ";") { padvance(mut p) }
+    }
+    if decls.len() == 1u64 { return decls[0] }
+    push_stmt(mut code, JsStmtKind.SBlock(decls))
+}
+
+priv fn parse_stmt(mut p: Parser, mut code: JsCode) -> u64 fails { JsError } {
+    let t: Tok = pcur(p)
+    if t.kind == TK_PUNCT {
+        if t.text == ";" {
+            padvance(mut p)
+            return push_stmt(mut code, JsStmtKind.SEmpty)
+        }
+        if t.text == "{" {
+            return parse_block(mut p, mut code)?
+        }
+    }
+    if t.kind == TK_IDENT {
+        if t.text == "var" || t.text == "let" || t.text == "const" {
+            return parse_var_stmt(mut p, mut code, true)?
+        }
+        if t.text == "function" {
+            padvance(mut p)
+            let name: str = pexpect_ident(mut p)?
+            let params: Vec<str> = parse_params(mut p)?
+            let body: u64 = parse_block(mut p, mut code)?
+            let fid: u64 = push_func(mut code, name.clone(), params, body, false)
+            return push_stmt(mut code, JsStmtKind.SFuncDecl(name, fid))
+        }
+        if t.text == "if" {
+            padvance(mut p)
+            pexpect_punct(mut p, "(")?
+            let cond: u64 = parse_assign(mut p, mut code)?
+            pexpect_punct(mut p, ")")?
+            let then_s: u64 = parse_stmt(mut p, mut code)?
+            let else_s: u64 = JS_NONE
+            if pat_ident(p, "else") {
+                padvance(mut p)
+                else_s = parse_stmt(mut p, mut code)?
+            }
+            return push_stmt(mut code, JsStmtKind.SIf(cond, then_s, else_s))
+        }
+        if t.text == "while" {
+            padvance(mut p)
+            pexpect_punct(mut p, "(")?
+            let cond: u64 = parse_assign(mut p, mut code)?
+            pexpect_punct(mut p, ")")?
+            let body: u64 = parse_stmt(mut p, mut code)?
+            return push_stmt(mut code, JsStmtKind.SWhile(cond, body))
+        }
+        if t.text == "do" {
+            padvance(mut p)
+            let body: u64 = parse_stmt(mut p, mut code)?
+            if !pat_ident(p, "while") { fail JsError { msg: "expected while after do" } }
+            padvance(mut p)
+            pexpect_punct(mut p, "(")?
+            let cond: u64 = parse_assign(mut p, mut code)?
+            pexpect_punct(mut p, ")")?
+            if pat_punct(p, ";") { padvance(mut p) }
+            return push_stmt(mut code, JsStmtKind.SDoWhile(cond, body))
+        }
+        if t.text == "for" {
+            padvance(mut p)
+            pexpect_punct(mut p, "(")?
+            let init: u64 = JS_NONE
+            if pat_punct(p, ";") {
+                padvance(mut p)
+            } else if pat_ident(p, "var") || pat_ident(p, "let") || pat_ident(p, "const") {
+                init = parse_var_stmt(mut p, mut code, false)?
+                pexpect_punct(mut p, ";")?
+            } else {
+                let e: u64 = parse_assign(mut p, mut code)?
+                init = push_stmt(mut code, JsStmtKind.SExpr(e))
+                pexpect_punct(mut p, ";")?
+            }
+            let cond: u64 = JS_NONE
+            if !pat_punct(p, ";") {
+                cond = parse_assign(mut p, mut code)?
+            }
+            pexpect_punct(mut p, ";")?
+            let update: u64 = JS_NONE
+            if !pat_punct(p, ")") {
+                update = parse_assign(mut p, mut code)?
+            }
+            pexpect_punct(mut p, ")")?
+            let body: u64 = parse_stmt(mut p, mut code)?
+            return push_stmt(mut code, JsStmtKind.SFor(init, cond, update, body))
+        }
+        if t.text == "return" {
+            padvance(mut p)
+            let e: u64 = JS_NONE
+            if !pat_punct(p, ";") && !pat_punct(p, "}") && pcur(p).kind != TK_EOF {
+                e = parse_assign(mut p, mut code)?
+            }
+            if pat_punct(p, ";") { padvance(mut p) }
+            return push_stmt(mut code, JsStmtKind.SReturn(e))
+        }
+        if t.text == "break" {
+            padvance(mut p)
+            if pat_punct(p, ";") { padvance(mut p) }
+            return push_stmt(mut code, JsStmtKind.SBreak)
+        }
+        if t.text == "continue" {
+            padvance(mut p)
+            if pat_punct(p, ";") { padvance(mut p) }
+            return push_stmt(mut code, JsStmtKind.SContinue)
+        }
+        if t.text == "throw" {
+            padvance(mut p)
+            let e: u64 = parse_assign(mut p, mut code)?
+            if pat_punct(p, ";") { padvance(mut p) }
+            return push_stmt(mut code, JsStmtKind.SThrow(e))
+        }
+        if t.text == "debugger" {
+            padvance(mut p)
+            if pat_punct(p, ";") { padvance(mut p) }
+            return push_stmt(mut code, JsStmtKind.SEmpty)
+        }
+    }
+    let e: u64 = parse_assign(mut p, mut code)?
+    if pat_punct(p, ";") { padvance(mut p) }
+    push_stmt(mut code, JsStmtKind.SExpr(e))
+}
+
+/// Parses one script, appending its AST to `code`; returns its top-level statement ids.
+pub fn js_parse_script(mut code: JsCode, src: str) -> Vec<u64> fails { JsError } {
+    let toks: Vec<Tok> = js_tokenize(src)?
+    let p: Parser = Parser { toks: toks }
+    parse_program_into(mut p, mut code)?
+}
+
+// ---- Runtime creation and values ----
+
+pub fn js_new_obj(mut rt: JsRuntime, kind: u8) -> u64 {
+    rt.objs.push(JsObj { kind: kind })
+    rt.objs.len() - 1u64
+}
+
+pub fn js_new_native(mut rt: JsRuntime, native_id: u32) -> JsValue {
+    let id: u64 = js_new_obj(mut rt, OBJ_NATIVE)
+    rt.objs[id].native_id = native_id
+    js_obj(id)
+}
+
+pub fn js_env_new(mut rt: JsRuntime, parent: u64) -> u64 {
+    rt.envs.push(JsEnv { parent: parent })
+    rt.envs.len() - 1u64
+}
+
+pub struct BindingRef {
+    pub env: u64 = 0u64
+    pub idx: u64 = 0u64
+}
+
+pub fn js_env_find(rt: JsRuntime, env: u64, name: str) -> Option<BindingRef> {
+    let cur: u64 = env
+    let depth: u64 = 0u64
+    while cur != JS_NONE && cur < rt.envs.len() && depth < 64u64 {
+        for i in 0..rt.envs[cur].vars.len() {
+            if rt.envs[cur].vars[i].name == name {
+                return .Some(BindingRef { env: cur, idx: i })
+            }
+        }
+        cur = rt.envs[cur].parent
+        depth += 1u64
+    }
+    .None
+}
+
+pub fn js_env_get(rt: JsRuntime, env: u64, name: str) -> Option<JsValue> {
+    match js_env_find(rt, env, name) {
+        .Some(b) => .Some(rt.envs[b.env].vars[b.idx].value.clone()),
+        .None => .None,
+    }
+}
+
+pub fn js_env_declare(mut rt: JsRuntime, env: u64, name: str, value: JsValue, is_const: bool) {
+    match js_env_find(rt, env, name) {
+        .Some(b) => {
+            if !rt.envs[b.env].vars[b.idx].is_const {
+                rt.envs[b.env].vars[b.idx].value = value.clone()
+            }
+        }
+        .None => {
+            rt.envs[env].vars.push(JsBinding { name: name.clone(), value: value.clone(), is_const: is_const })
+        }
+    }
+}
+
+pub fn js_env_set(mut rt: JsRuntime, env: u64, name: str, value: JsValue) {
+    match js_env_find(rt, env, name) {
+        .Some(b) => {
+            if !rt.envs[b.env].vars[b.idx].is_const {
+                rt.envs[b.env].vars[b.idx].value = value.clone()
+            }
+        }
+        .None => {
+            rt.envs[0].vars.push(JsBinding { name: name.clone(), value: value.clone(), is_const: false })
+        }
+    }
+}
+
+pub fn js_bind_global(mut rt: JsRuntime, name: str, value: JsValue) {
+    js_env_declare(mut rt, 0u64, name, value, false)
+}
+
+pub fn js_new_runtime(base_url: str, doc_nodes_len: u64) -> JsRuntime {
+    let rt: JsRuntime = JsRuntime { base_url: base_url.clone() }
+    rt.global_env = 0u64
+    rt.envs.push(JsEnv { parent: JS_NONE })
+    for i in 0..doc_nodes_len { rt.dom_refs.push(JS_NONE) }
+    rt.window_obj = js_new_obj(mut rt, OBJ_WINDOW)
+    rt.doc_obj = js_new_obj(mut rt, OBJ_DOCUMENT)
+    rt.console_obj = js_new_obj(mut rt, OBJ_CONSOLE)
+    rt.math_obj = js_new_obj(mut rt, OBJ_MATH)
+    rt.json_obj = js_new_obj(mut rt, OBJ_JSON)
+    rt.location_obj = js_new_obj(mut rt, OBJ_LOCATION)
+    rt.navigator_obj = js_new_obj(mut rt, OBJ_NAVIGATOR)
+    js_bind_global(mut rt, "window", js_obj(rt.window_obj))
+    js_bind_global(mut rt, "globalThis", js_obj(rt.window_obj))
+    js_bind_global(mut rt, "self", js_obj(rt.window_obj))
+    js_bind_global(mut rt, "document", js_obj(rt.doc_obj))
+    js_bind_global(mut rt, "console", js_obj(rt.console_obj))
+    js_bind_global(mut rt, "Math", js_obj(rt.math_obj))
+    js_bind_global(mut rt, "JSON", js_obj(rt.json_obj))
+    js_bind_global(mut rt, "location", js_obj(rt.location_obj))
+    js_bind_global(mut rt, "navigator", js_obj(rt.navigator_obj))
+    js_bind_global(mut rt, "undefined", js_undef())
+    js_bind_global(mut rt, "NaN", js_num(std.f64.NAN))
+    js_bind_global(mut rt, "Infinity", js_num(std.f64.INFINITY))
+    js_bind_global(mut rt, "alert", js_new_native(mut rt, NAT_ALERT))
+    js_bind_global(mut rt, "confirm", js_new_native(mut rt, NAT_CONFIRM))
+    js_bind_global(mut rt, "prompt", js_new_native(mut rt, NAT_PROMPT))
+    js_bind_global(mut rt, "setTimeout", js_new_native(mut rt, NAT_SET_TIMEOUT))
+    js_bind_global(mut rt, "clearTimeout", js_new_native(mut rt, NAT_CLEAR_TIMEOUT))
+    js_bind_global(mut rt, "setInterval", js_new_native(mut rt, NAT_SET_INTERVAL))
+    js_bind_global(mut rt, "clearInterval", js_new_native(mut rt, NAT_CLEAR_INTERVAL))
+    js_bind_global(mut rt, "requestAnimationFrame", js_new_native(mut rt, NAT_REQUEST_ANIM))
+    js_bind_global(mut rt, "parseInt", js_new_native(mut rt, NAT_PARSE_INT))
+    js_bind_global(mut rt, "parseFloat", js_new_native(mut rt, NAT_PARSE_FLOAT))
+    js_bind_global(mut rt, "isNaN", js_new_native(mut rt, NAT_IS_NAN))
+    js_bind_global(mut rt, "String", js_new_native(mut rt, NAT_STRING))
+    js_bind_global(mut rt, "Number", js_new_native(mut rt, NAT_NUMBER))
+    js_bind_global(mut rt, "Boolean", js_new_native(mut rt, NAT_BOOLEAN))
+    js_bind_global(mut rt, "Array", js_new_native(mut rt, NAT_ARRAY))
+    js_bind_global(mut rt, "Object", js_new_native(mut rt, NAT_OBJECT))
+    rt
+}
+
+pub fn js_console_push(mut rt: JsRuntime, text: str) {
+    if rt.console.len() >= 200u64 { return }
+    rt.console.push(text.clone())
+}
+
+pub fn js_num_to_str(n: f64) -> str {
+    if n != n { return "NaN" }
+    if n == std.f64.INFINITY { return "Infinity" }
+    if n == std.f64.NEG_INFINITY { return "-Infinity" }
+    let out: str = std.text.with_capacity(24u64)
+    std.text.push_f64_shortest_compact(mut out, n)
+    out
+}
+
+pub fn js_to_str(rt: JsRuntime, v: JsValue) -> str {
+    if v.kind == V_UNDEF { return "undefined" }
+    if v.kind == V_NULL { return "null" }
+    if v.kind == V_BOOL { return if v.num != 0.0 { "true" } else { "false" } }
+    if v.kind == V_NUM { return js_num_to_str(v.num) }
+    if v.kind == V_STR { return v.text.clone() }
+    if v.kind == V_OBJ {
+        if v.obj >= rt.objs.len() { return "[object Object]" }
+        let k: u8 = rt.objs[v.obj].kind
+        if k == OBJ_ARRAY {
+            let out = std.text.Builder.new()
+            let n: u64 = rt.objs[v.obj].array.len()
+            for i in 0..n {
+                if i > 0u64 { out.push_byte(44u8) }
+                let el: JsValue = rt.objs[v.obj].array[i].clone()
+                if !js_is_nullish(el) {
+                    out.push_str(js_to_str(rt, el))
+                }
+            }
+            return out.finish()
+        }
+        if k == OBJ_FUNC || k == OBJ_NATIVE { return "function () { [code] }" }
+        if k == OBJ_ELEMENT { return "[object HTMLElement]" }
+        if k == OBJ_DOCUMENT { return "[object Document]" }
+        if k == OBJ_LOCATION { return rt.base_url.clone() }
+        if k == OBJ_EVENT { return "[object Event]" }
+        return "[object Object]"
+    }
+    ""
+}
+
+pub fn js_to_num(v: JsValue) -> f64 {
+    if v.kind == V_UNDEF { return std.f64.NAN }
+    if v.kind == V_NULL { return 0.0 }
+    if v.kind == V_BOOL { return v.num }
+    if v.kind == V_NUM { return v.num }
+    if v.kind == V_STR {
+        let t: str = v.text.trim()
+        if t.len() == 0u64 { return 0.0 }
+        let parsed: Option<f64> = try {
+            .Some(std.num.parse_f64(t)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        match parsed {
+            .Some(x) => return x,
+            .None => return std.f64.NAN,
+        }
+    }
+    std.f64.NAN
+}
+
+pub fn js_str_cmp(a: str, b: str) -> i64 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let n: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < n {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        if ca < cb { return -1i64 }
+        if ca > cb { return 1i64 }
+        i += 1u64
+    }
+    if na < nb { -1i64 } else if na > nb { 1i64 } else { 0i64 }
+}
+
+// ---- Evaluation ----
+
+enum Flow {
+    Normal
+    Return(JsValue)
+    Break
+    Continue
+}
+
+priv fn js_tick(mut rt: JsRuntime) fails { JsError } {
+    rt.steps += 1u64
+    if rt.steps > rt.max_steps {
+        fail JsError { msg: "script step limit exceeded" }
+    }
+}
+
+pub fn js_make_function(mut rt: JsRuntime, func_id: u64, env: u64) -> JsValue {
+    let id: u64 = js_new_obj(mut rt, OBJ_FUNC)
+    rt.objs[id].func = func_id
+    rt.objs[id].env = env
+    js_obj(id)
+}
+
+priv fn js_eval_args(mut rt: JsRuntime, mut doc: Document, env: u64, args: Vec<u64>) -> Vec<JsValue> fails { JsError } {
+    let out: Vec<JsValue> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        out.push(js_eval_expr(mut rt, mut doc, env, args[i])?)
+    }
+    out
+}
+
+priv fn js_to_bool_from_str(s: str) -> bool {
+    s.len() > 0u64
+}
+
+priv fn js_loose_eq(a: JsValue, b: JsValue) -> bool {
+    if js_is_nullish(a) && js_is_nullish(b) { return true }
+    if a.kind == b.kind {
+        if a.kind == V_NUM { return a.num == b.num }
+        if a.kind == V_STR { return a.text == b.text }
+        if a.kind == V_BOOL { return a.num == b.num }
+        if a.kind == V_OBJ { return a.obj == b.obj }
+        return true
+    }
+    if a.kind == V_BOOL { return js_loose_eq(js_num(a.num), b) }
+    if b.kind == V_BOOL { return js_loose_eq(a, js_num(b.num)) }
+    if (a.kind == V_NUM && b.kind == V_STR) || (a.kind == V_STR && b.kind == V_NUM) {
+        let na: f64 = js_to_num(a)
+        let nb: f64 = js_to_num(b)
+        return na == nb
+    }
+    false
+}
+
+priv fn js_strict_eq(a: JsValue, b: JsValue) -> bool {
+    if a.kind != b.kind { return false }
+    if a.kind == V_NUM { return a.num == b.num }
+    if a.kind == V_STR { return a.text == b.text }
+    if a.kind == V_BOOL { return a.num == b.num }
+    if a.kind == V_OBJ { return a.obj == b.obj }
+    true
+}
+
+priv fn js_binop(rt: JsRuntime, op: u8, a: JsValue, b: JsValue) -> JsValue {
+    if op == 1u8 {
+        if a.kind == V_STR || b.kind == V_STR {
+            return js_str("${js_to_str(rt, a)}${js_to_str(rt, b)}")
+        }
+        return js_num(js_to_num(a) + js_to_num(b))
+    }
+    if op == 2u8 { return js_num(js_to_num(a) - js_to_num(b)) }
+    if op == 3u8 { return js_num(js_to_num(a) * js_to_num(b)) }
+    if op == 4u8 { return js_num(js_to_num(a) / js_to_num(b)) }
+    if op == 5u8 { return js_num(js_to_num(a) % js_to_num(b)) }
+    if op == 6u8 { return js_bool(js_loose_eq(a, b)) }
+    if op == 7u8 { return js_bool(!js_loose_eq(a, b)) }
+    if op == 8u8 { return js_bool(js_strict_eq(a, b)) }
+    if op == 9u8 { return js_bool(!js_strict_eq(a, b)) }
+    if op == 10u8 || op == 11u8 || op == 12u8 || op == 13u8 {
+        if a.kind == V_STR && b.kind == V_STR {
+            let c: i64 = js_str_cmp(a.text, b.text)
+            if op == 10u8 { return js_bool(c < 0i64) }
+            if op == 11u8 { return js_bool(c <= 0i64) }
+            if op == 12u8 { return js_bool(c > 0i64) }
+            return js_bool(c >= 0i64)
+        }
+        let x: f64 = js_to_num(a)
+        let y: f64 = js_to_num(b)
+        if op == 10u8 { return js_bool(x < y) }
+        if op == 11u8 { return js_bool(x <= y) }
+        if op == 12u8 { return js_bool(x > y) }
+        return js_bool(x >= y)
+    }
+    let ia: i64 = js_to_num(a).to_i64()
+    let ib: i64 = js_to_num(b).to_i64()
+    if op == 14u8 { return js_num((ia & ib).to_f64()) }
+    if op == 15u8 { return js_num((ia | ib).to_f64()) }
+    if op == 16u8 { return js_num((ia ^ ib).to_f64()) }
+    js_undef()
+}
+
+priv fn js_eval_binary_parts(mut rt: JsRuntime, mut doc: Document, env: u64, op: u8, le: u64, re: u64) -> JsValue fails { JsError } {
+    let a: JsValue = js_eval_expr(mut rt, mut doc, env, le)?
+    let b: JsValue = js_eval_expr(mut rt, mut doc, env, re)?
+    js_binop(rt, op, a, b)
+}
+
+priv fn js_eval_target_get(mut rt: JsRuntime, mut doc: Document, env: u64, target: u64) -> JsValue fails { JsError } {
+    let k: JsExprKind = rt.code.exprs[target].kind.clone()
+    match k {
+        JsExprKind.EIdent(name) => {
+            match js_env_get(rt, env, name) {
+                .Some(v) => v,
+                .None => js_undef(),
+            }
+        }
+        JsExprKind.EMember(obj_e, name) => {
+            let obj: JsValue = js_eval_expr(mut rt, mut doc, env, obj_e)?
+            js_get_prop(mut rt, doc, obj, name)?
+        }
+        JsExprKind.EIndex(obj_e, idx_e) => {
+            let obj: JsValue = js_eval_expr(mut rt, mut doc, env, obj_e)?
+            let idx: JsValue = js_eval_expr(mut rt, mut doc, env, idx_e)?
+            js_get_index(mut rt, doc, obj, idx)?
+        }
+        _ => fail JsError { msg: "invalid assignment target" },
+    }
+}
+
+priv fn js_eval_target_set(mut rt: JsRuntime, mut doc: Document, env: u64, target: u64, value: JsValue) -> JsValue fails { JsError } {
+    let k: JsExprKind = rt.code.exprs[target].kind.clone()
+    match k {
+        JsExprKind.EIdent(name) => {
+            js_env_set(mut rt, env, name, value)
+            js_undef()
+        }
+        JsExprKind.EMember(obj_e, name) => {
+            let obj: JsValue = js_eval_expr(mut rt, mut doc, env, obj_e)?
+            js_set_prop(mut rt, mut doc, obj, name, value)?
+            js_undef()
+        }
+        JsExprKind.EIndex(obj_e, idx_e) => {
+            let obj: JsValue = js_eval_expr(mut rt, mut doc, env, obj_e)?
+            let idx: JsValue = js_eval_expr(mut rt, mut doc, env, idx_e)?
+            js_set_index(mut rt, mut doc, obj, idx, value)?
+            js_undef()
+        }
+        _ => fail JsError { msg: "invalid assignment target" },
+    }
+}
+
+priv fn js_eval_update(mut rt: JsRuntime, mut doc: Document, env: u64, inc: bool, prefix: bool, target: u64) -> JsValue fails { JsError } {
+    let old: JsValue = js_eval_target_get(mut rt, mut doc, env, target)?
+    let n: f64 = js_to_num(old)
+    let new_n: f64 = if inc { n + 1.0 } else { n - 1.0 }
+    let nv: JsValue = js_num(new_n)
+    let _ = js_eval_target_set(mut rt, mut doc, env, target, nv.clone())?
+    if prefix { nv } else { js_num(n) }
+}
+
+priv fn js_eval_assign(mut rt: JsRuntime, mut doc: Document, env: u64, op: u8, target: u64, value_e: u64) -> JsValue fails { JsError } {
+    let rhs: JsValue = js_eval_expr(mut rt, mut doc, env, value_e)?
+    if op == 0u8 {
+        let _ = js_eval_target_set(mut rt, mut doc, env, target, rhs.clone())?
+        return rhs
+    }
+    let old: JsValue = js_eval_target_get(mut rt, mut doc, env, target)?
+    let bin: u8 = if op == 1u8 { 1u8 } else if op == 2u8 { 2u8 } else if op == 3u8 { 3u8 } else if op == 4u8 { 4u8 } else { 5u8 }
+    let nv: JsValue = js_binop(rt, bin, old, rhs)
+    let _ = js_eval_target_set(mut rt, mut doc, env, target, nv.clone())?
+    nv
+}
+
+priv fn js_eval_new(mut rt: JsRuntime, mut doc: Document, env: u64, callee_e: u64, arg_es: Vec<u64>) -> JsValue fails { JsError } {
+    let ck: JsExprKind = rt.code.exprs[callee_e].kind.clone()
+    let args: Vec<JsValue> = js_eval_args(mut rt, mut doc, env, arg_es)?
+    match ck {
+        JsExprKind.EIdent(name) => {
+            if name == "Array" {
+                let id: u64 = js_new_obj(mut rt, OBJ_ARRAY)
+                if args.len() == 1u64 && args[0].kind == V_NUM {
+                    let count: u64 = if args[0].num > 0.0 { args[0].num.to_i64().to_u64() } else { 0u64 }
+                    let cap: u64 = if count > 100_000u64 { 100_000u64 } else { count }
+                    for i in 0..cap { rt.objs[id].array.push(js_undef()) }
+                } else {
+                    for i in 0..args.len() { rt.objs[id].array.push(args[i].clone()) }
+                }
+                return js_obj(id)
+            }
+            if name == "Object" {
+                let id: u64 = js_new_obj(mut rt, OBJ_PLAIN)
+                return js_obj(id)
+            }
+            if name == "String" {
+                if args.len() > 0u64 { return js_str(js_to_str(rt, args[0])) }
+                return js_str("")
+            }
+            if name == "Number" {
+                if args.len() > 0u64 { return js_num(js_to_num(args[0])) }
+                return js_num(0.0)
+            }
+            if name == "Boolean" {
+                if args.len() > 0u64 { return js_bool(js_is_truthy(args[0])) }
+                return js_bool(false)
+            }
+            if name == "Error" || name == "TypeError" || name == "RangeError" {
+                let id: u64 = js_new_obj(mut rt, OBJ_PLAIN)
+                let msg: str = if args.len() > 0u64 { js_to_str(rt, args[0]) } else { "" }
+                rt.objs[id].props.push(JsProp { name: "message", value: js_str(msg) })
+                return js_obj(id)
+            }
+            if name == "Date" {
+                let id: u64 = js_new_obj(mut rt, OBJ_PLAIN)
+                return js_obj(id)
+            }
+            // Fall through to a normal call for user constructors / unknown names.
+            let callee: JsValue = js_eval_expr(mut rt, mut doc, env, callee_e)?
+            let r: JsValue = js_call_value(mut rt, mut doc, callee, args, js_undef())?
+            if r.kind == V_OBJ { return r }
+            let id: u64 = js_new_obj(mut rt, OBJ_PLAIN)
+            js_obj(id)
+        }
+        _ => {
+            let callee: JsValue = js_eval_expr(mut rt, mut doc, env, callee_e)?
+            let r: JsValue = js_call_value(mut rt, mut doc, callee, args, js_undef())?
+            if r.kind == V_OBJ { return r }
+            let id: u64 = js_new_obj(mut rt, OBJ_PLAIN)
+            js_obj(id)
+        }
+    }
+}
+
+pub fn js_eval_expr(mut rt: JsRuntime, mut doc: Document, env: u64, expr_id: u64) -> JsValue fails { JsError } {
+    js_tick(mut rt)?
+    if expr_id >= rt.code.exprs.len() { fail JsError { msg: "bad expression" } }
+    let k: JsExprKind = rt.code.exprs[expr_id].kind.clone()
+    match k {
+        JsExprKind.ENum(n) => js_num(n),
+        JsExprKind.EStr(s) => js_str(s),
+        JsExprKind.EBool(b) => js_bool(b),
+        JsExprKind.ENull => js_null(),
+        JsExprKind.EUndef => js_undef(),
+        JsExprKind.EThis => rt.cur_this.clone(),
+        JsExprKind.EIdent(name) => {
+            match js_env_get(rt, env, name) {
+                .Some(v) => v,
+                .None => js_undef(),
+            }
+        }
+        JsExprKind.EArray(elems) => {
+            let id: u64 = js_new_obj(mut rt, OBJ_ARRAY)
+            for i in 0..elems.len() {
+                let v: JsValue = js_eval_expr(mut rt, mut doc, env, elems[i])?
+                rt.objs[id].array.push(v)
+            }
+            js_obj(id)
+        }
+        JsExprKind.EObject(inits) => {
+            let id: u64 = js_new_obj(mut rt, OBJ_PLAIN)
+            for i in 0..inits.len() {
+                let v: JsValue = js_eval_expr(mut rt, mut doc, env, inits[i].expr)?
+                rt.objs[id].props.push(JsProp { name: inits[i].key.clone(), value: v })
+            }
+            js_obj(id)
+        }
+        JsExprKind.EFunc(fid) => js_make_function(mut rt, fid, env),
+        JsExprKind.EMember(obj_e, name) => {
+            let obj: JsValue = js_eval_expr(mut rt, mut doc, env, obj_e)?
+            js_get_prop(mut rt, doc, obj, name)?
+        }
+        JsExprKind.EIndex(obj_e, idx_e) => {
+            let obj: JsValue = js_eval_expr(mut rt, mut doc, env, obj_e)?
+            let idx: JsValue = js_eval_expr(mut rt, mut doc, env, idx_e)?
+            js_get_index(mut rt, doc, obj, idx)?
+        }
+        JsExprKind.ECall(callee_e, arg_es) => {
+            let ck: JsExprKind = rt.code.exprs[callee_e].kind.clone()
+            match ck {
+                JsExprKind.EMember(recv_e, mname) => {
+                    let recv: JsValue = js_eval_expr(mut rt, mut doc, env, recv_e)?
+                    let args: Vec<JsValue> = js_eval_args(mut rt, mut doc, env, arg_es)?
+                    js_call_method(mut rt, mut doc, recv, mname, args)?
+                }
+                _ => {
+                    let callee: JsValue = js_eval_expr(mut rt, mut doc, env, callee_e)?
+                    let args: Vec<JsValue> = js_eval_args(mut rt, mut doc, env, arg_es)?
+                    js_call_value(mut rt, mut doc, callee, args, js_undef())?
+                }
+            }
+        }
+        JsExprKind.ENew(callee_e, arg_es) => js_eval_new(mut rt, mut doc, env, callee_e, arg_es)?,
+        JsExprKind.EUnary(op, e) => {
+            if op == 1u8 {
+                let v: JsValue = js_eval_expr(mut rt, mut doc, env, e)?
+                js_bool(!js_is_truthy(v))
+            } else if op == 2u8 {
+                let v: JsValue = js_eval_expr(mut rt, mut doc, env, e)?
+                js_num(0.0 - js_to_num(v))
+            } else if op == 3u8 {
+                let v: JsValue = js_eval_expr(mut rt, mut doc, env, e)?
+                js_num(js_to_num(v))
+            } else if op == 4u8 {
+                let v: JsValue = js_eval_expr(mut rt, mut doc, env, e)?
+                let iv: i64 = js_to_num(v).to_i64()
+                js_num((0i64 - iv - 1i64).to_f64())
+            } else if op == 5u8 {
+                let v: JsValue = js_eval_expr(mut rt, mut doc, env, e)?
+                if v.kind == V_UNDEF { js_str("undefined") }
+                else if v.kind == V_NULL { js_str("object") }
+                else if v.kind == V_BOOL { js_str("boolean") }
+                else if v.kind == V_NUM { js_str("number") }
+                else if v.kind == V_STR { js_str("string") }
+                else {
+                    if v.obj < rt.objs.len() && (rt.objs[v.obj].kind == OBJ_FUNC || rt.objs[v.obj].kind == OBJ_NATIVE) {
+                        js_str("function")
+                    } else {
+                        js_str("object")
+                    }
+                }
+            } else {
+                let _ = js_eval_expr(mut rt, mut doc, env, e)?
+                js_undef()
+            }
+        }
+        JsExprKind.EBinary(op, le, re) => js_eval_binary_parts(mut rt, mut doc, env, op, le, re)?,
+        JsExprKind.ELogical(lop, le, re) => {
+            let a: JsValue = js_eval_expr(mut rt, mut doc, env, le)?
+            if lop == 0u8 {
+                if !js_is_truthy(a) { a } else { js_eval_expr(mut rt, mut doc, env, re)? }
+            } else {
+                if js_is_truthy(a) { a } else { js_eval_expr(mut rt, mut doc, env, re)? }
+            }
+        }
+        JsExprKind.EAssign(op, target, value_e) => js_eval_assign(mut rt, mut doc, env, op, target, value_e)?,
+        JsExprKind.EUpdate(inc_code, prefix, target) => js_eval_update(mut rt, mut doc, env, inc_code == 0u8, prefix, target)?,
+        JsExprKind.ECond(ce, ae, be) => {
+            let c: JsValue = js_eval_expr(mut rt, mut doc, env, ce)?
+            if js_is_truthy(c) {
+                js_eval_expr(mut rt, mut doc, env, ae)?
+            } else {
+                js_eval_expr(mut rt, mut doc, env, be)?
+            }
+        }
+    }
+}
+
+pub fn js_call_value(mut rt: JsRuntime, mut doc: Document, callee: JsValue, args: Vec<JsValue>, this_val: JsValue) -> JsValue fails { JsError } {
+    if callee.kind != V_OBJ || callee.obj >= rt.objs.len() {
+        fail JsError { msg: "called value is not a function" }
+    }
+    let kind: u8 = rt.objs[callee.obj].kind
+    if kind == OBJ_NATIVE {
+        let nid: u32 = rt.objs[callee.obj].native_id
+        return js_call_native(mut rt, mut doc, nid, args, this_val)?
+    }
+    if kind == OBJ_FUNC {
+        if rt.call_depth >= 64u64 { fail JsError { msg: "call stack overflow" } }
+        let func_id: u64 = rt.objs[callee.obj].func
+        let closure_env: u64 = rt.objs[callee.obj].env
+        if func_id >= rt.code.funcs.len() { fail JsError { msg: "bad function" } }
+        let f: JsFunc = rt.code.funcs[func_id].clone()
+        let call_env: u64 = js_env_new(mut rt, closure_env)
+        for i in 0..f.params.len() {
+            let pv: JsValue = if i < args.len() { args[i].clone() } else { js_undef() }
+            js_env_declare(mut rt, call_env, f.params[i], pv, false)
+        }
+        let arg_obj: u64 = js_new_obj(mut rt, OBJ_ARRAY)
+        for i in 0..args.len() { rt.objs[arg_obj].array.push(args[i].clone()) }
+        js_env_declare(mut rt, call_env, "arguments", js_obj(arg_obj), false)
+        let saved_this: JsValue = rt.cur_this.clone()
+        rt.cur_this = this_val.clone()
+        rt.call_depth += 1u64
+        let flow: Flow = js_exec_stmt(mut rt, mut doc, call_env, f.body)?
+        rt.call_depth -= 1u64
+        rt.cur_this = saved_this
+        match flow {
+            Flow.Normal => js_undef(),
+            Flow.Return(v) => v,
+            Flow.Break | Flow.Continue => fail JsError { msg: "illegal break/continue" },
+        }
+    } else {
+        fail JsError { msg: "called value is not a function" }
+    }
+}
+
+priv fn js_hoist(mut rt: JsRuntime, env: u64, stmts: Vec<u64>) {
+    for i in 0..stmts.len() {
+        let sid: u64 = stmts[i]
+        if sid >= rt.code.stmts.len() { continue }
+        let k: JsStmtKind = rt.code.stmts[sid].kind.clone()
+        match k {
+            JsStmtKind.SFuncDecl(name, fid) => {
+                let fv: JsValue = js_make_function(mut rt, fid, env)
+                js_env_declare(mut rt, env, name, fv, false)
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn js_exec_statements(mut rt: JsRuntime, mut doc: Document, env: u64, stmts: Vec<u64>) -> Flow fails { JsError } {
+    js_hoist(mut rt, env, stmts)
+    for i in 0..stmts.len() {
+        let flow: Flow = js_exec_stmt(mut rt, mut doc, env, stmts[i])?
+        match flow {
+            Flow.Normal => {}
+            Flow.Return(v) => return Flow.Return(v),
+            Flow.Break => return Flow.Break,
+            Flow.Continue => return Flow.Continue,
+        }
+    }
+    Flow.Normal
+}
+
+priv fn js_exec_stmt(mut rt: JsRuntime, mut doc: Document, env: u64, stmt_id: u64) -> Flow fails { JsError } {
+    js_tick(mut rt)?
+    if stmt_id >= rt.code.stmts.len() { fail JsError { msg: "bad statement" } }
+    let k: JsStmtKind = rt.code.stmts[stmt_id].kind.clone()
+    match k {
+        JsStmtKind.SEmpty => Flow.Normal,
+        JsStmtKind.SExpr(e) => {
+            let _ = js_eval_expr(mut rt, mut doc, env, e)?
+            Flow.Normal
+        }
+        JsStmtKind.SVar(dkind, name, init) => {
+            let v: JsValue = if init == JS_NONE {
+                js_undef()
+            } else {
+                js_eval_expr(mut rt, mut doc, env, init)?
+            }
+            js_env_declare(mut rt, env, name, v, dkind == 2u8)
+            Flow.Normal
+        }
+        JsStmtKind.SFuncDecl(name, fid) => {
+            let fv: JsValue = js_make_function(mut rt, fid, env)
+            js_env_declare(mut rt, env, name, fv, false)
+            Flow.Normal
+        }
+        JsStmtKind.SBlock(list) => js_exec_statements(mut rt, mut doc, env, list)?,
+        JsStmtKind.SIf(cond, then_s, else_s) => {
+            let c: JsValue = js_eval_expr(mut rt, mut doc, env, cond)?
+            if js_is_truthy(c) {
+                js_exec_stmt(mut rt, mut doc, env, then_s)?
+            } else if else_s != JS_NONE {
+                js_exec_stmt(mut rt, mut doc, env, else_s)?
+            } else {
+                Flow.Normal
+            }
+        }
+        JsStmtKind.SWhile(cond, body) => {
+            let out: Flow = Flow.Normal
+            while true {
+                js_tick(mut rt)?
+                let c: JsValue = js_eval_expr(mut rt, mut doc, env, cond)?
+                if !js_is_truthy(c) { break }
+                let fl: Flow = js_exec_stmt(mut rt, mut doc, env, body)?
+                match fl {
+                    Flow.Normal => {}
+                    Flow.Continue => {}
+                    Flow.Break => { break }
+                    Flow.Return(v) => { out = Flow.Return(v); break }
+                }
+            }
+            out
+        }
+        JsStmtKind.SDoWhile(cond, body) => {
+            let out: Flow = Flow.Normal
+            while true {
+                js_tick(mut rt)?
+                let fl: Flow = js_exec_stmt(mut rt, mut doc, env, body)?
+                match fl {
+                    Flow.Normal => {}
+                    Flow.Continue => {}
+                    Flow.Break => { break }
+                    Flow.Return(v) => { out = Flow.Return(v); break }
+                }
+                let c: JsValue = js_eval_expr(mut rt, mut doc, env, cond)?
+                if !js_is_truthy(c) { break }
+            }
+            out
+        }
+        JsStmtKind.SFor(init, cond, update, body) => {
+            if init != JS_NONE {
+                let _ = js_exec_stmt(mut rt, mut doc, env, init)?
+            }
+            let out: Flow = Flow.Normal
+            while true {
+                js_tick(mut rt)?
+                if cond != JS_NONE {
+                    let c: JsValue = js_eval_expr(mut rt, mut doc, env, cond)?
+                    if !js_is_truthy(c) { break }
+                }
+                let fl: Flow = js_exec_stmt(mut rt, mut doc, env, body)?
+                match fl {
+                    Flow.Normal | Flow.Continue => {}
+                    Flow.Break => { break }
+                    Flow.Return(v) => { out = Flow.Return(v); break }
+                }
+                if update != JS_NONE {
+                    let _ = js_eval_expr(mut rt, mut doc, env, update)?
+                }
+            }
+            out
+        }
+        JsStmtKind.SReturn(e) => {
+            let v: JsValue = if e == JS_NONE { js_undef() } else { js_eval_expr(mut rt, mut doc, env, e)? }
+            Flow.Return(v)
+        }
+        JsStmtKind.SBreak => Flow.Break,
+        JsStmtKind.SContinue => Flow.Continue,
+        JsStmtKind.SThrow(e) => {
+            let v: JsValue = js_eval_expr(mut rt, mut doc, env, e)?
+            fail JsError { msg: "Uncaught ${js_to_str(rt, v)}" }
+        }
+    }
+}
+
+// ---- Native functions and timers ----
+
+priv fn js_parse_int_prefix(s: str, radix_in: i64) -> f64 {
+    let t: str = s.trim()
+    let n: u64 = t.len()
+    if n == 0u64 { return std.f64.NAN }
+    let i: u64 = 0u64
+    let neg: bool = false
+    if t.byte(0u64) == 45u8 { neg = true; i = 1u64 }
+    else if t.byte(0u64) == 43u8 { i = 1u64 }
+    let radix: i64 = radix_in
+    if radix == 0i64 {
+        if i + 1u64 < n && t.byte(i) == 48u8 && (t.byte(i + 1u64) == 120u8 || t.byte(i + 1u64) == 88u8) {
+            radix = 16i64
+            i += 2u64
+        } else {
+            radix = 10i64
+        }
+    } else if radix == 16i64 && i + 1u64 < n && t.byte(i) == 48u8 && (t.byte(i + 1u64) == 120u8 || t.byte(i + 1u64) == 88u8) {
+        i += 2u64
+    }
+    if radix < 2i64 || radix > 36i64 { return std.f64.NAN }
+    let val: f64 = 0.0
+    let any: bool = false
+    while i < n {
+        let b: u8 = t.byte(i)
+        let mut_d: i64 = -1i64
+        if b >= 48u8 && b <= 57u8 { mut_d = (b - 48u8).to_i64() }
+        else if b >= 65u8 && b <= 90u8 { mut_d = (b - 55u8).to_i64() }
+        else if b >= 97u8 && b <= 122u8 { mut_d = (b - 87u8).to_i64() }
+        if mut_d < 0i64 || mut_d >= radix { break }
+        val = val * radix.to_f64() + mut_d.to_f64()
+        any = true
+        i += 1u64
+    }
+    if !any { return std.f64.NAN }
+    if neg { 0.0 - val } else { val }
+}
+
+priv fn js_parse_float_prefix(s: str) -> f64 {
+    let t: str = s.trim()
+    let n: u64 = t.len()
+    if n == 0u64 { return std.f64.NAN }
+    let i: u64 = 0u64
+    if t.byte(0u64) == 45u8 || t.byte(0u64) == 43u8 { i = 1u64 }
+    let start_digits: u64 = i
+    while i < n && t.byte(i) >= 48u8 && t.byte(i) <= 57u8 { i += 1u64 }
+    if i < n && t.byte(i) == 46u8 {
+        i += 1u64
+        while i < n && t.byte(i) >= 48u8 && t.byte(i) <= 57u8 { i += 1u64 }
+    }
+    if i == start_digits { return std.f64.NAN }
+    let end0: u64 = i
+    if i < n && (t.byte(i) == 101u8 || t.byte(i) == 69u8) {
+        let j: u64 = i + 1u64
+        if j < n && (t.byte(j) == 43u8 || t.byte(j) == 45u8) { j += 1u64 }
+        let ds: u64 = j
+        while j < n && t.byte(j) >= 48u8 && t.byte(j) <= 57u8 { j += 1u64 }
+        if j > ds { i = j }
+    }
+    let sub: str = t[0u64..i].clone()
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(sub)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => v,
+        .None => std.f64.NAN,
+    }
+}
+
+priv fn js_add_timer(mut rt: JsRuntime, handler: JsValue, delay_ms: f64, interval: bool) -> JsValue {
+    if rt.timers.len() >= 256u64 { return js_num(0.0) }
+    let ms: f64 = if delay_ms > 0.0 { delay_ms } else { 0.0 }
+    let mut_ns: u64 = (ms * 1_000_000.0).to_i64().to_u64()
+    if interval && mut_ns < 16_000_000u64 { mut_ns = 16_000_000u64 }
+    let id: u64 = rt.next_timer
+    rt.next_timer += 1u64
+    rt.timers.push(JsTimer {
+        id: id
+        due_ns: rt.now_ns + mut_ns
+        interval_ns: if interval { mut_ns } else { 0u64 }
+        handler: handler.clone()
+        cancelled: false
+    })
+    js_num(id.to_f64())
+}
+
+priv fn js_find_timer(mut rt: JsRuntime, id: f64) -> u64 {
+    let tid: u64 = id.to_i64().to_u64()
+    for i in 0..rt.timers.len() {
+        if rt.timers[i].id == tid {
+            return i
+        }
+    }
+    JS_NONE
+}
+
+priv fn js_call_native(mut rt: JsRuntime, mut doc: Document, nid: u32, args: Vec<JsValue>, this_val: JsValue) -> JsValue fails { JsError } {
+    if nid == NAT_ALERT || nid == NAT_CONFIRM || nid == NAT_PROMPT {
+        let msg: str = ""
+        for i in 0..args.len() {
+            if i > 0u64 { msg.push(" ") }
+            msg.push(js_to_str(rt, args[i]))
+        }
+        js_console_push(mut rt, "[${if nid == NAT_ALERT { "alert" } else if nid == NAT_CONFIRM { "confirm" } else { "prompt" }}] ${msg}")
+        if nid == NAT_CONFIRM { return js_bool(true) }
+        if nid == NAT_PROMPT { return js_str("") }
+        return js_undef()
+    }
+    if nid == NAT_SET_TIMEOUT || nid == NAT_SET_INTERVAL || nid == NAT_REQUEST_ANIM {
+        if args.len() == 0u64 { return js_num(0.0) }
+        let delay: f64 = if nid == NAT_REQUEST_ANIM {
+            16.0
+        } else if args.len() >= 2u64 {
+            js_to_num(args[1])
+        } else {
+            0.0
+        }
+        return js_add_timer(mut rt, args[0].clone(), delay, nid == NAT_SET_INTERVAL)
+    }
+    if nid == NAT_CLEAR_TIMEOUT || nid == NAT_CLEAR_INTERVAL {
+        if args.len() > 0u64 {
+            let ix: u64 = js_find_timer(mut rt, js_to_num(args[0]))
+            if ix != JS_NONE { rt.timers[ix].cancelled = true }
+        }
+        return js_undef()
+    }
+    if nid == NAT_PARSE_INT {
+        if args.len() == 0u64 { return js_num(std.f64.NAN) }
+        let radix: i64 = if args.len() >= 2u64 { js_to_num(args[1]).to_i64() } else { 0i64 }
+        return js_num(js_parse_int_prefix(js_to_str(rt, args[0]), radix))
+    }
+    if nid == NAT_PARSE_FLOAT {
+        if args.len() == 0u64 { return js_num(std.f64.NAN) }
+        return js_num(js_parse_float_prefix(js_to_str(rt, args[0])))
+    }
+    if nid == NAT_IS_NAN {
+        if args.len() == 0u64 { return js_bool(true) }
+        let n: f64 = js_to_num(args[0])
+        return js_bool(n != n)
+    }
+    if nid == NAT_STRING {
+        if args.len() == 0u64 { return js_str("") }
+        return js_str(js_to_str(rt, args[0]))
+    }
+    if nid == NAT_NUMBER {
+        if args.len() == 0u64 { return js_num(0.0) }
+        return js_num(js_to_num(args[0]))
+    }
+    if nid == NAT_BOOLEAN {
+        if args.len() == 0u64 { return js_bool(false) }
+        return js_bool(js_is_truthy(args[0]))
+    }
+    if nid == NAT_ARRAY {
+        let id: u64 = js_new_obj(mut rt, OBJ_ARRAY)
+        if args.len() == 1u64 && args[0].kind == V_NUM {
+            let count: u64 = if args[0].num > 0.0 { args[0].num.to_i64().to_u64() } else { 0u64 }
+            let cap: u64 = if count > 100_000u64 { 100_000u64 } else { count }
+            for i in 0..cap { rt.objs[id].array.push(js_undef()) }
+        } else {
+            for i in 0..args.len() { rt.objs[id].array.push(args[i].clone()) }
+        }
+        return js_obj(id)
+    }
+    if nid == NAT_OBJECT {
+        if args.len() > 0u64 && args[0].kind == V_OBJ { return args[0].clone() }
+        let id: u64 = js_new_obj(mut rt, OBJ_PLAIN)
+        return js_obj(id)
+    }
+    if nid == NAT_CONSOLE_LOG {
+        let out: str = ""
+        for i in 0..args.len() {
+            if i > 0u64 { out.push(" ") }
+            out.push(js_to_str(rt, args[i]))
+        }
+        js_console_push(mut rt, out)
+        return js_undef()
+    }
+    if nid == NAT_EVENT_PREVENT {
+        if this_val.kind == V_OBJ && this_val.obj < rt.objs.len() && rt.objs[this_val.obj].kind == OBJ_EVENT {
+            let ix: u64 = rt.objs[this_val.obj].event_ix
+            if ix < rt.events.len() { rt.events[ix] = true }
+        }
+        return js_undef()
+    }
+    js_undef()
+}
+
+/// Fires timers due at `now_ns`; returns true when any callback ran.
+pub fn js_run_timers(mut rt: JsRuntime, mut doc: Document, now_ns: u64) -> bool {
+    rt.now_ns = now_ns
+    let fired: bool = false
+    let i: u64 = 0u64
+    while i < rt.timers.len() {
+        if rt.timers[i].cancelled {
+            i += 1u64
+            continue
+        }
+        if rt.timers[i].due_ns > now_ns {
+            i += 1u64
+            continue
+        }
+        let handler: JsValue = rt.timers[i].handler.clone()
+        let interval: u64 = rt.timers[i].interval_ns
+        if interval == 0u64 {
+            rt.timers[i].cancelled = true
+        } else {
+            rt.timers[i].due_ns = now_ns + interval
+        }
+        fired = true
+        rt.steps = 0u64
+        js_console_wrap_call(mut rt, mut doc, handler)
+        i += 1u64
+    }
+    // Drop cancelled timers so the shell stops rescheduling ticks when none remain.
+    let kept: Vec<JsTimer> = Vec.with_capacity(rt.timers.len())
+    for j in 0..rt.timers.len() {
+        if !rt.timers[j].cancelled { kept.push(rt.timers[j].clone()) }
+    }
+    rt.timers = kept
+    fired
+}
+
+pub fn js_console_wrap_call(mut rt: JsRuntime, mut doc: Document, handler: JsValue) {
+    let saved: JsValue = rt.cur_this.clone()
+    rt.cur_this = js_undef()
+    let ok: bool = try {
+        let _ = js_call_value(mut rt, mut doc, handler, Vec.new(), js_undef())?
+        true
+    } catch {
+        e => {
+            js_console_push(mut rt, "Uncaught ${e}")
+            false
+        }
+    }
+    rt.cur_this = saved
+    let _ = ok
+}
+
+pub fn js_run_inline_code(mut rt: JsRuntime, mut doc: Document, node: u64, code: str, event_val: JsValue) {
+    let saved: JsValue = rt.cur_this.clone()
+    rt.cur_this = js_dom_wrap(mut rt, doc, node)
+    rt.steps = 0u64
+    try {
+        let stmts: Vec<u64> = js_parse_script(mut rt.code, code)?
+        let env: u64 = js_env_new(mut rt, 0u64)
+        js_env_declare(mut rt, env, "event", event_val, false)
+        let _ = js_exec_statements(mut rt, mut doc, env, stmts)?
+    } catch {
+        e => {
+            js_console_push(mut rt, "Uncaught ${e}")
+        }
+    }
+    rt.cur_this = saved
+}

@@ -1,0 +1,923 @@
+/// Simple web browser: HTTP fetch, HTML DOM, CSS cascade, JavaScript engine, images, and UI.
+namespace browser
+
+const WINDOW_W: f32 = 1040.0
+const WINDOW_H: f32 = 760.0
+const HOME_URL: str = "https://example.com/"
+const MAX_RESPONSE_BYTES: u64 = 1_048_576u64
+const MAX_STYLESHEET_BYTES: u64 = 262_144u64
+const MAX_SCRIPT_BYTES: u64 = 524_288u64
+const MAX_IMAGE_BYTES: u64 = 2_000_000u64
+const MAX_IMAGE_PIXELS: u64 = 4_000_000u64
+const MAX_IMAGE_SIDE: f32 = 520.0
+const MAX_IMAGES: u64 = 16u64
+const MAX_EXTERNAL_STYLES: u64 = 6u64
+const MAX_EXTERNAL_SCRIPTS: u64 = 8u64
+const MAX_INLINE_SCRIPTS: u64 = 24u64
+
+@derive(Eq, Show)
+pub enum Msg {
+    AddressChanged(str)
+    Go
+    Open(str)
+    Click(u64)
+    Back
+    Forward
+    Reload
+    Home
+    JsTick
+}
+
+pub struct StateImage {
+    pub src: str = ""
+    pub alt: str = ""
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub orig_w: u32 = 0u32
+    pub orig_h: u32 = 0u32
+    pub rgba: Vec<u8> = []
+    pub image_raw: u32 = 0u32
+    pub failed: bool = false
+}
+
+pub struct State {
+    pub address: str = "example.com"
+    pub url: str = ""
+    pub title: str = "Blood Browser"
+    pub info: str = "Enter a URL and press Enter"
+    pub dom: Document = Document {}
+    pub rules: Vec<CssRule> = []
+    pub js: JsRuntime = JsRuntime {}
+    pub images: Vec<StateImage> = []
+    pub history: Vec<str> = []
+    pub hist_pos: i64 = -1i64
+    pub error: bool = false
+    pub release_images: Vec<u32> = []
+}
+
+// ---- URLs and formatting ----
+
+priv fn normalize_url(input: str) -> str {
+    let t: str = input.trim()
+    if t.len == 0u64 { return "" }
+    if starts_with_ci(t, "http://") || starts_with_ci(t, "https://") { return t.clone() }
+    if std.text.find_sub_in(t, 0u64, t.len, "://") is .Some(_) { return t.clone() }
+    if starts_with_ci(t, "localhost") || starts_with_ci(t, "127.")
+        || starts_with_ci(t, "0.0.0.0") || starts_with_ci(t, "[::1]") {
+        return "http://${t}"
+    }
+    "https://${t}"
+}
+
+priv fn display_title(url: str) -> str {
+    match std.text.find_sub_in(url, 0u64, url.len, "://") {
+        .Some(sep) => {
+            let start: u64 = sep + 3u64
+            if start < url.len { return url[start..url.len].clone() }
+            ""
+        }
+        .None => url.clone(),
+    }
+}
+
+priv fn last_slash_from(s: str, start: u64, end: u64) -> u64 {
+    let last: u64 = if start > 0u64 { start - 1u64 } else { 0u64 }
+    let i: u64 = start
+    while i < end {
+        if s.byte(i) == 47u8 { last = i }
+        i += 1u64
+    }
+    last
+}
+
+pub fn resolve_url(base: str, href: str) -> str {
+    let h: str = href.trim()
+    if h.len == 0u64 { return "" }
+    if h.byte(0u64) == 35u8 { return "" }
+    if starts_with_ci(h, "http://") || starts_with_ci(h, "https://") { return h.clone() }
+    if starts_with_ci(h, "mailto:") || starts_with_ci(h, "javascript:")
+        || starts_with_ci(h, "data:") || starts_with_ci(h, "tel:")
+        || starts_with_ci(h, "about:") {
+        return ""
+    }
+    let sep: u64 = match std.text.find_sub_in(base, 0u64, base.len, "://") {
+        .Some(v) => v,
+        .None => {
+            if h.len >= 2u64 && h.byte(0u64) == 47u8 && h.byte(1u64) == 47u8 {
+                return "https:${h}"
+            }
+            return h.clone()
+        }
+    }
+    let after: u64 = sep + 3u64
+    let path_start: u64 = std.text.find_byte_in(base, after, base.len, 47u8)
+    if h.len >= 2u64 && h.byte(0u64) == 47u8 && h.byte(1u64) == 47u8 {
+        let out = std.text.Builder.with_capacity(base.len + h.len)
+        out.push_str(base[0u64..sep])
+        out.push_str(":")
+        out.push_str(h)
+        return out.finish()
+    }
+    if h.byte(0u64) == 47u8 {
+        let out = std.text.Builder.with_capacity(path_start + h.len)
+        out.push_str(base[0u64..path_start])
+        out.push_str(h)
+        return out.finish()
+    }
+    if h.byte(0u64) == 63u8 {
+        let q: u64 = std.text.find_byte_in(base, 0u64, base.len, 63u8)
+        let f: u64 = std.text.find_byte_in(base, 0u64, base.len, 35u8)
+        let cut: u64 = if q < f { q } else { f }
+        let out = std.text.Builder.with_capacity(cut + h.len)
+        out.push_str(base[0u64..cut])
+        out.push_str(h)
+        return out.finish()
+    }
+    let q: u64 = std.text.find_byte_in(base, 0u64, base.len, 63u8)
+    let f: u64 = std.text.find_byte_in(base, 0u64, base.len, 35u8)
+    let end: u64 = if q < f { q } else { f }
+    let dir_end: u64 = if path_start < base.len {
+        last_slash_from(base, path_start + 1u64, end) + 1u64
+    } else {
+        path_start
+    }
+    let out = std.text.Builder.with_capacity(base.len + h.len + 1u64)
+    out.push_str(base[0u64..dir_end])
+    if path_start >= base.len { out.push_byte(47u8) }
+    out.push_str(h)
+    out.finish()
+}
+
+priv fn format_info(status: u16, bytes: u64, ct: str) -> str {
+    let out = std.text.Builder.with_capacity(64u64 + ct.len)
+    out.push_str("HTTP ")
+    out.push_u64(status.to_u64())
+    out.push_str(" | ")
+    if bytes >= 1024u64 {
+        let scaled: u64 = bytes * 10u64 / 1024u64
+        out.push_u64(scaled / 10u64)
+        out.push_byte(46u8)
+        out.push_u64(scaled % 10u64)
+        out.push_str(" KB")
+    } else {
+        out.push_u64(bytes)
+        out.push_str(" B")
+    }
+    if ct.len > 0u64 {
+        out.push_str(" | ")
+        out.push_str(ct)
+    }
+    out.finish()
+}
+
+priv fn is_html_doc(ct: str, body: str) -> bool {
+    if ct.len > 0u64 { return contains_ci(ct, "html") }
+    let n: u64 = body.len
+    let i: u64 = 0u64
+    if n >= 3u64 && body.byte(0u64) == 0xEFu8 && body.byte(1u64) == 0xBBu8 && body.byte(2u64) == 0xBFu8 {
+        i = 3u64
+    }
+    while i < n && is_html_space(body.byte(i)) { i += 1u64 }
+    i < n && body.byte(i) == 60u8
+}
+
+priv fn is_textual(ct: str) -> bool {
+    if ct.len == 0u64 { return true }
+    if contains_ci(ct, "text/") { return true }
+    if contains_ci(ct, "html") || contains_ci(ct, "xml") || contains_ci(ct, "json")
+        || contains_ci(ct, "javascript") || contains_ci(ct, "ecmascript") || contains_ci(ct, "svg") {
+        return true
+    }
+    false
+}
+
+// ---- HTTP ----
+
+struct HttpResult {
+    pub ok: bool = false
+    pub url: str = ""
+    pub status: u16 = 0u16
+    pub content_type: str = ""
+    pub bytes: Vec<u8> = []
+    pub error: str = ""
+}
+
+priv fn describe_error(e: http.ClientError) -> str {
+    match e {
+        http.ClientError.Request { kind, .. } => {
+            match kind {
+                http.RequestError.Insecure => "cleartext http:// is blocked by the client".clone()
+                http.RequestError.InvalidUrl { detail } => "invalid URL: ${detail}"
+                http.RequestError.Dns { host, detail } => "DNS lookup failed for ${host}: ${detail}"
+                http.RequestError.Connect { detail } => "connection failed: ${detail}"
+                http.RequestError.Timeout { phase } => "timed out during ${phase}"
+                http.RequestError.Tls { kind: tk, detail } => "TLS failed (${tk}): ${detail}"
+                http.RequestError.TooManyRedirects { max } => "too many redirects (limit ${max})"
+                http.RequestError.Downgrade { target } => "refused https downgrade to ${target}"
+                http.RequestError.BadRedirect { detail } => "bad redirect: ${detail}"
+                http.RequestError.Cancelled => "request cancelled".clone()
+                other => "request failed: ${other}"
+            }
+        }
+        http.ClientError.Response { status, kind, .. } => {
+            match kind {
+                http.ResponseError.BodyTooLarge { seen, max } => "HTTP ${status}: body too large (${seen} > ${max} bytes)"
+                http.ResponseError.Status => "HTTP ${status}"
+                http.ResponseError.Decode { detail } => "HTTP ${status}: decode error: ${detail}"
+                http.ResponseError.Malformed { detail } => "HTTP ${status}: malformed response: ${detail}"
+            }
+        }
+    }
+}
+
+priv fn http_get(url: str, max_bytes: u64) -> HttpResult needs { http.Client } {
+    let req: http.ClientRequest = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 8_000u64
+            headers_ms: 12_000u64
+            total_ms: 20_000u64
+            idle_ms: 12_000u64
+        })
+        .with_max_response_bytes(max_bytes)
+    let outcome: Result<http.ClientResponse, http.ClientError> = try {
+        http.execute_with_redirects(req, http.RedirectConfig {})?
+    }
+    match outcome {
+        .Err(err) => HttpResult {
+            ok: false
+            url: url.clone()
+            error: describe_error(err)
+        }
+        .Ok(resp) => {
+            let ct: str = match resp.header("Content-Type") {
+                .Some(v) => v.clone()
+                .None => ""
+            }
+            let final_url: str = if resp.url.len > 0u64 { resp.url.clone() } else { url.clone() }
+            HttpResult {
+                ok: true
+                url: final_url
+                status: resp.status
+                content_type: ct
+                bytes: resp.body.clone()
+            }
+        }
+    }
+}
+
+// ---- Synthetic documents ----
+
+priv fn simple_document(heading: str, message: str, error_color: bool) -> Document {
+    let doc: Document = dom_new_document()
+    let html: u64 = dom_new_element(mut doc, "html", Vec.new())
+    dom_append_child(mut doc, 0u64, html)
+    let head: u64 = dom_new_element(mut doc, "head", Vec.new())
+    dom_append_child(mut doc, html, head)
+    let title: u64 = dom_new_element(mut doc, "title", Vec.new())
+    dom_append_child(mut doc, head, title)
+    let tt: u64 = dom_new_text(mut doc, heading.clone())
+    dom_append_child(mut doc, title, tt)
+    let body: u64 = dom_new_element(mut doc, "body", Vec.new())
+    dom_append_child(mut doc, html, body)
+    if error_color {
+        dom_set_attr(mut doc, body, "style", "color: #ff8c8c;")
+    }
+    let h1: u64 = dom_new_element(mut doc, "h1", Vec.new())
+    dom_append_child(mut doc, body, h1)
+    let h1t: u64 = dom_new_text(mut doc, heading)
+    dom_append_child(mut doc, h1, h1t)
+    let pre: u64 = dom_new_element(mut doc, "pre", Vec.new())
+    dom_append_child(mut doc, body, pre)
+    let mt: u64 = dom_new_text(mut doc, message)
+    dom_append_child(mut doc, pre, mt)
+    doc.html_id = html
+    doc.head_id = head
+    doc.body_id = body
+    doc
+}
+
+priv fn fresh_runtime(doc: Document, url: str) -> JsRuntime {
+    let rt: JsRuntime = js_new_runtime(url, doc.nodes.len())
+    rt
+}
+
+// ---- JS execution ----
+
+priv fn run_js_code(mut rt: JsRuntime, mut doc: Document, code: str) {
+    rt.steps = 0u64
+    rt.cur_this = js_undef()
+    try {
+        let stmts: Vec<u64> = js_parse_script(mut rt.code, code)?
+        let _ = js_exec_statements(mut rt, mut doc, 0u64, stmts)?
+    } catch {
+        e => {
+            let msg: str = "Uncaught ${e}"
+            js_console_push(mut rt, msg)
+        }
+    }
+}
+
+priv fn run_page_scripts(mut rt: JsRuntime, mut doc: Document, base_url: str) needs { http.Client } {
+    let scripts: Vec<ScriptRef> = collect_scripts(doc)
+    let total: u64 = if scripts.len() > MAX_INLINE_SCRIPTS { MAX_INLINE_SCRIPTS } else { scripts.len() }
+    let ext_count: u64 = 0u64
+    for i in 0..total {
+        let code: str = ""
+        if scripts[i].src.len > 0u64 {
+            if ext_count >= MAX_EXTERNAL_SCRIPTS { continue }
+            ext_count += 1u64
+            let u: str = resolve_url(base_url, scripts[i].src)
+            if u.len == 0u64 { continue }
+            let r: HttpResult = http_get(u, MAX_SCRIPT_BYTES)
+            if r.ok && r.status >= 200u16 && r.status < 300u16 {
+                code = std.text.from_utf8_lossy(r.bytes.view_of())
+            }
+        } else {
+            code = scripts[i].code.clone()
+        }
+        if code.len == 0u64 { continue }
+        run_js_code(mut rt, mut doc, code)
+    }
+}
+
+// ---- Images ----
+
+priv fn failed_image(src: str, alt: str) -> StateImage {
+    StateImage { src: src.clone(), alt: alt.clone(), failed: true }
+}
+
+priv fn fetch_image(src: str, alt: str) -> StateImage needs { http.Client } {
+    let res: HttpResult = http_get(src, MAX_IMAGE_BYTES)
+    if !res.ok || res.status < 200u16 || res.status >= 300u16 {
+        return failed_image(src, alt)
+    }
+    let ct: str = res.content_type.clone()
+    let is_svg: bool = contains_ci(ct, "svg") || (res.bytes.len() >= 4u64 && res.bytes[0u64] == 60u8)
+    if is_svg {
+        let surface: Option<svg.Surface> = try {
+            .Some(svg.render(res.bytes.view_of(), 480u64, 0u64)?)
+        } catch {
+            _ => .None,
+        }
+        match surface {
+            .Some(s) => {
+                if s.width > 0u64 && s.height > 0u64 && s.width * s.height <= MAX_IMAGE_PIXELS && s.pixels.len() == s.width * s.height * 4u64 {
+                    return StateImage {
+                        src: src.clone()
+                        alt: alt.clone()
+                        w: s.width.to_u32()
+                        h: s.height.to_u32()
+                        orig_w: s.width.to_u32()
+                        orig_h: s.height.to_u32()
+                        rgba: s.pixels.clone()
+                    }
+                }
+                return failed_image(src, alt)
+            }
+            .None => return failed_image(src, alt)
+        }
+    }
+    let caps: image.Caps = image.Caps { max_pixels: MAX_IMAGE_PIXELS, max_chunks: image.DEFAULT_MAX_CHUNKS }
+    let decoded: Option<image.Image> = try {
+        .Some(image.decode(res.bytes.view_of(), caps)?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+    match decoded {
+        .None => failed_image(src, alt),
+        .Some(img) => {
+            let ow: u32 = img.w
+            let oh: u32 = img.h
+            if ow == 0u32 || oh == 0u32 {
+                return failed_image(src, alt)
+            }
+            let max_s: f32 = MAX_IMAGE_SIDE
+            let mut_scale: f32 = 1.0
+            if ow.to_f32() > max_s { let s2: f32 = max_s / ow.to_f32(); if s2 < mut_scale { mut_scale = s2 } }
+            if oh.to_f32() > max_s { let s3: f32 = max_s / oh.to_f32(); if s3 < mut_scale { mut_scale = s3 } }
+            if mut_scale >= 0.999 {
+                return StateImage {
+                    src: src.clone()
+                    alt: alt.clone()
+                    w: ow
+                    h: oh
+                    orig_w: ow
+                    orig_h: oh
+                    rgba: img.pixels.clone()
+                }
+            }
+            let tw: u32 = if (ow.to_f32() * mut_scale).to_i64() < 1i64 { 1u32 } else { (ow.to_f32() * mut_scale).to_i64().to_u32() }
+            let th: u32 = if (oh.to_f32() * mut_scale).to_i64() < 1i64 { 1u32 } else { (oh.to_f32() * mut_scale).to_i64().to_u32() }
+            let resized: Option<image.Image> = try {
+                .Some(image.resize(img, tw, th)?)
+            } catch {
+                image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+            }
+            match resized {
+                .Some(rs) => StateImage {
+                    src: src.clone()
+                    alt: alt.clone()
+                    w: rs.w
+                    h: rs.h
+                    orig_w: ow
+                    orig_h: oh
+                    rgba: rs.pixels.clone()
+                }
+                .None => StateImage {
+                    src: src.clone()
+                    alt: alt.clone()
+                    w: ow
+                    h: oh
+                    orig_w: ow
+                    orig_h: oh
+                    rgba: img.pixels.clone()
+                }
+            }
+        }
+    }
+}
+
+priv fn load_images_for_current_dom(mut s: State, base_url: str) needs { http.Client } {
+    let nodes: Vec<u64> = collect_image_nodes(s.dom)
+    for i in 0..nodes.len() {
+        if s.images.len() >= MAX_IMAGES { break }
+        let node: u64 = nodes[i]
+        let src_raw: str = dom_attr_str(s.dom, node, "src")
+        if src_raw.len == 0u64 { continue }
+        if starts_with_ci(src_raw, "data:") { continue }
+        let src: str = resolve_url(base_url, src_raw)
+        if src.len == 0u64 { continue }
+        let exists: bool = false
+        for j in 0..s.images.len() {
+            if s.images[j].src == src {
+                exists = true
+                break
+            }
+        }
+        if exists { continue }
+        let alt: str = dom_attr_str(s.dom, node, "alt")
+        let img: StateImage = fetch_image(src, alt)
+        s.images.push(img)
+    }
+}
+
+priv fn queue_release_images(mut s: State) {
+    for i in 0..s.images.len() {
+        if s.images[i].image_raw != 0u32 {
+            s.release_images.push(s.images[i].image_raw)
+        }
+    }
+    s.images.clear()
+}
+
+priv fn image_raw_for(s: State, src: str) -> u32 {
+    for i in 0..s.images.len() {
+        if s.images[i].src == src { return s.images[i].image_raw }
+    }
+    0u32
+}
+
+// ---- Page loading and navigation ----
+
+priv fn refresh_title(mut s: State) {
+    let t: str = dom_document_title(s.dom)
+    if t.len > 0u64 {
+        s.title = t
+    } else if s.url.len > 0u64 {
+        s.title = display_title(s.url.clone())
+    } else {
+        s.title = "Blood Browser"
+    }
+}
+
+priv fn install_synthetic(mut s: State, heading: str, message: str, error_color: bool, url: str, info: str, is_error: bool) {
+    queue_release_images(mut s)
+    let doc: Document = simple_document(heading, message, error_color)
+    s.error = is_error
+    s.dom = doc
+    s.rules = ua_rules()
+    s.js = fresh_runtime(s.dom, url.clone())
+    s.url = url.clone()
+    s.address = url.clone()
+    s.title = heading.clone()
+    s.info = info.clone()
+}
+
+pub fn load_page(mut s: State, raw_url: str, nav_depth: u64) needs { http.Client, std.sys.Clock } {
+    let requested: str = normalize_url(raw_url)
+    if requested.len == 0u64 {
+        s.info = "Enter a URL and press Enter"
+        return
+    }
+    s.info = "Loading..."
+    let res: HttpResult = http_get(requested, MAX_RESPONSE_BYTES)
+    if !res.ok {
+        install_synthetic(mut s, "Request failed", "Request failed: ${res.error}", true, requested.clone(), "Request failed", true)
+        return
+    }
+    let final_url: str = if res.url.len > 0u64 { res.url } else { requested }
+    let ct: str = res.content_type
+    let text: str = std.text.from_utf8_lossy(res.bytes.view_of())
+    let info: str = format_info(res.status, res.bytes.len(), ct)
+    if !is_html_doc(ct, text) {
+        if is_textual(ct) {
+            install_synthetic(mut s, display_title(final_url.clone()), text, false, final_url, info, false)
+        } else {
+            install_synthetic(mut s, "Binary content", "Binary content (${ct}): ${res.bytes.len()} bytes - not displayed.", true, final_url, info, false)
+        }
+        return
+    }
+    // Parse DOM.
+    let doc: Document = parse_html_document(text)
+    // CSS cascade rules.
+    let rules: Vec<CssRule> = ua_rules()
+    let order: u64 = 0u64
+    let styles: Vec<str> = collect_style_texts(doc)
+    for i in 0..styles.len() {
+        let parsed: Vec<CssRule> = parse_stylesheet_with_origin(styles[i], 1u8, order)
+        for r in move parsed { rules.push(r) }
+        order += 1000u64
+    }
+    let links: Vec<str> = collect_stylesheet_links(doc)
+    let link_n: u64 = if links.len() > MAX_EXTERNAL_STYLES { MAX_EXTERNAL_STYLES } else { links.len() }
+    for i in 0..link_n {
+        let href: str = resolve_url(final_url, links[i])
+        if href.len == 0u64 { continue }
+        let cres: HttpResult = http_get(href, MAX_STYLESHEET_BYTES)
+        if cres.ok && cres.status >= 200u16 && cres.status < 300u16 {
+            let ctext: str = std.text.from_utf8_lossy(cres.bytes.view_of())
+            let parsed: Vec<CssRule> = parse_stylesheet_with_origin(ctext, 1u8, order)
+            for r in move parsed { rules.push(r) }
+            order += 1000u64
+        }
+    }
+    // JavaScript.
+    let rt: JsRuntime = js_new_runtime(final_url, doc.nodes.len())
+    rt.now_ns = std.sys.Clock.now()
+    run_page_scripts(mut rt, mut doc, final_url)
+    let _ = js_dispatch_event(mut rt, mut doc, 0u64, "DOMContentLoaded")
+    let _ = js_dispatch_event(mut rt, mut doc, 0u64, "load")
+    if rt.pending_nav.len > 0u64 && nav_depth < 3u64 {
+        let target: str = resolve_url(final_url, rt.pending_nav.clone())
+        if target.len > 0u64 {
+            load_page(mut s, target, nav_depth + 1u64)
+            return
+        }
+    }
+    // Install state.
+    queue_release_images(mut s)
+    s.error = false
+    s.dom = doc
+    s.rules = rules
+    s.js = rt
+    s.url = final_url.clone()
+    s.address = final_url.clone()
+    s.info = info
+    load_images_for_current_dom(mut s, final_url)
+    refresh_title(mut s)
+}
+
+priv fn navigate(mut s: State, raw_url: str) needs { http.Client, std.sys.Clock } {
+    let requested: str = normalize_url(raw_url)
+    if requested.len == 0u64 {
+        s.info = "Enter a URL and press Enter"
+        return
+    }
+    load_page(mut s, requested, 0u64)
+    let keep: u64 = (s.hist_pos + 1i64).to_u64()
+    if keep < s.history.len() { s.history.truncate(keep) }
+    let visited: str = s.url.clone()
+    s.history.push(visited)
+    s.hist_pos = s.history.len().to_i64() - 1i64
+}
+
+priv fn nearest_href(doc: Document, node: u64) -> str {
+    let cur: u64 = node
+    let steps: u64 = 0u64
+    while cur != NO_NODE && cur < doc.nodes.len() && steps < 64u64 {
+        if doc.nodes[cur].tag == "a" {
+            let h: str = dom_attr_str(doc, cur, "href")
+            if h.len > 0u64 { return h }
+        }
+        if cur == 0u64 { break }
+        cur = doc.nodes[cur].parent
+        steps += 1u64
+    }
+    ""
+}
+
+priv fn handle_click(mut s: State, node: u64) needs { http.Client, std.sys.Clock } {
+    let prevented: bool = js_dispatch_event(mut s.js, mut s.dom, node, "click")
+    let href: str = nearest_href(s.dom, node)
+    let mut_nav: str = ""
+    if s.js.pending_nav.len > 0u64 {
+        let p: str = s.js.pending_nav.clone()
+        s.js.pending_nav = ""
+        mut_nav = resolve_url(s.url, p)
+    } else if !prevented && href.len > 0u64 {
+        mut_nav = resolve_url(s.url, href)
+    }
+    if mut_nav.len > 0u64 {
+        navigate(mut s, mut_nav)
+        return
+    }
+    refresh_title(mut s)
+    let base: str = s.url.clone()
+    load_images_for_current_dom(mut s, base)
+}
+
+priv fn handle_tick(mut s: State) needs { http.Client, std.sys.Clock } {
+    if s.js.timers.len() == 0u64 { return }
+    let now: u64 = std.sys.Clock.now()
+    s.js.now_ns = now
+    let ran: bool = js_run_timers(mut s.js, mut s.dom, now)
+    if !ran { return }
+    if s.js.pending_nav.len > 0u64 {
+        let p: str = s.js.pending_nav.clone()
+        s.js.pending_nav = ""
+        let target: str = resolve_url(s.url, p)
+        if target.len > 0u64 {
+            navigate(mut s, target)
+            return
+        }
+    }
+    refresh_title(mut s)
+    let base: str = s.url.clone()
+    load_images_for_current_dom(mut s, base)
+}
+
+priv fn on_browser(mut s: State, move msg: Msg) needs { http.Client, std.sys.Clock } {
+    match move msg {
+        .AddressChanged(text) => { s.address = move text }
+        .Go => { navigate(mut s, s.address.clone()) }
+        .Open(url) => { navigate(mut s, url) }
+        .Back => {
+            if s.hist_pos > 0i64 {
+                let idx: u64 = (s.hist_pos - 1i64).to_u64()
+                s.hist_pos -= 1i64
+                let target: str = s.history[idx].clone()
+                load_page(mut s, target, 0u64)
+            }
+        }
+        .Forward => {
+            let next: i64 = s.hist_pos + 1i64
+            if next >= 0i64 && next.to_u64() < s.history.len() {
+                s.hist_pos = next
+                let target: str = s.history[next.to_u64()].clone()
+                load_page(mut s, target, 0u64)
+            }
+        }
+        .Reload => {
+            let target: str = if s.url.len > 0u64 { s.url.clone() } else { s.address.clone() }
+            load_page(mut s, target, 0u64)
+        }
+        .Home => { navigate(mut s, HOME_URL) }
+        .Click(node) => { handle_click(mut s, node) }
+        .JsTick => { handle_tick(mut s) }
+    }
+}
+
+// ---- Image upload to the window ----
+
+priv fn sync_images(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost } {
+    let dirty: bool = false
+    let ok = r.with_window(ui.app.MAIN, |mut sh| {
+        if s.release_images.len() > 0u64 {
+            for i in 0..s.release_images.len() {
+                sh.release_image(ui.ImageId { raw: s.release_images[i] })
+            }
+            s.release_images.clear()
+        }
+        for i in 0..s.images.len() {
+            if s.images[i].image_raw == 0u32 && !s.images[i].failed
+                && s.images[i].w > 0u32 && s.images[i].h > 0u32 && s.images[i].rgba.len() > 0u64 {
+                let id: ui.ImageId = sh.upload_image(s.images[i].rgba.view_of(), s.images[i].w.to_u64(), s.images[i].h.to_u64())
+                s.images[i].image_raw = id.raw
+                dirty = true
+            }
+        }
+    })
+    let _ = ok
+    if dirty { r.invalidate(ui.app.MAIN) }
+}
+
+// ---- Rendering ----
+
+fn justify_for(align: u8) -> ui.Justify {
+    if align == 1u8 { ui.Justify.Center }
+    else if align == 2u8 { ui.Justify.End }
+    else { ui.Justify.Start }
+}
+
+priv fn draw_browser(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
+    let title_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(242u8, 237u8, 227u8, 1.0))
+        font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD)
+    })
+    let meta_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let field_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 5.0)
+        color: .Some(t.text)
+        font: ui.Font.sized(13.0, ui.FACE_MONO)
+        caret_ink: .Some(t.accent)
+    })
+    let page_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 8.0
+        pad: ui.Insets.all(12.0)
+        clip_children: true
+    })
+    let empty_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(226u8, 232u8, 240u8, 1.0))
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+
+    v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
+        v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Go)
+        v.row("toolbar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.button("back", "Back", .Back)
+            v.button("forward", "Forward", .Forward)
+            v.button("reload", "Reload", .Reload)
+            v.button("home", "Home", .Home)
+            v.field("address", "Enter a URL and press Enter", s.address,
+                ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: field_st },
+                |move text| .AddressChanged(move text))
+            v.button("go", "Go", .Go)
+        }
+        v.row("infobar", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text("title", s.title, title_st)
+            v.space()
+            v.text("info", s.info, meta_st)
+        }
+        v.scroll("page", ui.Box { style: page_st, w: .Fill, h: .Fill }) { mut v =>
+            v.col("doc", ui.Box { gap: 0.0 }) { mut v =>
+                let blocks: Vec<RenderBlock> = build_layout(s)
+                if blocks.len() == 0u64 {
+                    v.text("empty", "Nothing loaded yet. Type an address above and press Enter.", empty_st)
+                }
+                let bi: u64 = 0u64
+                for blk in move blocks {
+                    let blk_bg: ui.Color = blk.bg
+                    let blk_has_bg: bool = blk.has_bg
+                    let blk_pl: f32 = blk.pad_left
+                    let blk_pr: f32 = blk.pad_right
+                    match blk.kind {
+                        RenderBlockKind.Spacer { height } => {
+                            v.spacer("blk_${bi}", .Fill, .Fixed(height))
+                        }
+                        RenderBlockKind.Hr { color } => {
+                            let hs = v.style(ui.Style { bg: .Some(color) })
+                            v.rect("blk_${bi}", ui.Box { w: .Fill, h: .Fixed(1.0), style: hs })
+                        }
+                        RenderBlockKind.Image { image } => {
+                            let raw: u32 = image_raw_for(s, image.src)
+                            let j: ui.Justify = justify_for(image.align)
+                            let pad: ui.Insets = ui.Insets { left: blk_pl, right: blk_pr, top: 0.0, bottom: 0.0 }
+                            let bg_st: ui.StyleId = if blk_has_bg { v.style(ui.Style { bg: .Some(blk_bg) }) } else { ui.StyleId.none() }
+                            v.row("blk_${bi}", ui.Box { w: .Fill, h: .Hug, gap: 0.0, justify: j, pad: pad, style: bg_st }) { mut v =>
+                                if raw != 0u32 {
+                                    v.image("img", ui.Size { w: image.w_pt, h: image.h_pt }, ui.ImageId { raw: raw })
+                                } else {
+                                    let msg: str = if image.alt.len > 0u64 { "[image: ${image.alt}]" } else { "[image]" }
+                                    v.text("ph", msg, empty_st)
+                                }
+                                if image.click_node != NO_NODE {
+                                    v.on_click(.Click(image.click_node))
+                                }
+                            }
+                        }
+                        RenderBlockKind.Text { lines, align } => {
+                            let j: ui.Justify = justify_for(align)
+                            let pad: ui.Insets = ui.Insets { left: blk_pl, right: blk_pr, top: 0.0, bottom: 0.0 }
+                            let bg_st: ui.StyleId = if blk_has_bg { v.style(ui.Style { bg: .Some(blk_bg) }) } else { ui.StyleId.none() }
+                            v.col("blk_${bi}", ui.Box { w: .Fill, h: .Hug, gap: 0.0, pad: pad, style: bg_st }) { mut v =>
+                                let li: u64 = 0u64
+                                for line in move lines {
+                                    if line.runs.len() == 0u64 {
+                                        v.spacer("ln_${li}", .Fill, .Fixed(line.height_pt))
+                                    } else {
+                                        v.row("ln_${li}", ui.Box { w: .Fill, h: .Hug, gap: 0.0, justify: j, align: .Center }) { mut v =>
+                                            let ri: u64 = 0u64
+                                            for run in move line.runs {
+                                                let rs = v.style(ui.Style {
+                                                    color: .Some(run.style.color)
+                                                    bg: if run.style.has_bg { .Some(run.style.bg) } else { .None }
+                                                    font: ui.Font.sized(run.style.font_pt, run.style.face)
+                                                })
+                                                v.text("r_${ri}", run.text, rs)
+                                                if run.style.click_node != NO_NODE {
+                                                    v.on_click(.Click(run.style.click_node))
+                                                }
+                                                ri += 1u64
+                                            }
+                                        }
+                                    }
+                                    li += 1u64
+                                }
+                            }
+                        }
+                    }
+                    bi += 1u64
+                }
+            }
+        }
+        if s.js.console.len() > 0u64 {
+            let console_st = v.style(ui.Style {
+                bg: .Some(ui.Color.srgb(16u8, 18u8, 26u8, 1.0))
+                border_w: 1.0
+                border: .Some(t.border)
+                radius: 6.0
+                pad: ui.Insets.all(8.0)
+                clip_children: true
+            })
+            v.col("console", ui.Box { h: .Fixed(92.0), w: .Fill, gap: 1.0, style: console_st }) { mut v =>
+                let max_show: u64 = 5u64
+                let n: u64 = s.js.console.len()
+                let start: u64 = if n > max_show { n - max_show } else { 0u64 }
+                for i in start..n {
+                    v.text("c_${i}", s.js.console[i], meta_st)
+                }
+            }
+        }
+        v.text("hint", "Enter: open the address | click links or buttons on the page | Back / Forward browse history", meta_st)
+    }
+}
+
+// ---- Event loop ----
+
+priv fn run_browser() -> u8 needs { ui.WindowHost, http.Client, std.sys.Clock } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = State {}
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, "Blood Browser", WINDOW_W, WINDOW_H)
+        if s.js.timers.len() > 0u64 {
+            r.sh.every("jstick", std.time.millis(100), Msg.JsTick)
+        }
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                ui.app.TurnPump.Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is ui.app.TurnPump.Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                ui.app.TurnPump.Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_browser(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                ui.app.TurnPump.On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    on_browser(mut s, move msg)
+                    sync_images(mut r, mut s)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                ui.app.TurnPump.ShellChange { .. } => {
+                    pump = ui.app.TurnPump.Done
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    let cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+        allow_http: true
+        allow_private_ips: true
+    }
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(cfg), ui.WindowHost } {
+        run_browser()
+    }
+}

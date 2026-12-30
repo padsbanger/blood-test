@@ -1,0 +1,1009 @@
+/// DOM model, HTML parser, entity decoding, and DOM inspection helpers.
+namespace browser
+
+pub const NO_NODE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const MAX_DOM_NODES: u64 = 40_000u64
+pub const MAX_DOM_DEPTH: u64 = 128u64
+
+pub struct Attr {
+    pub name: str
+    pub value: str
+}
+
+pub struct DomNode {
+    pub tag: str
+    pub attrs: Vec<Attr> = []
+    pub children: Vec<u64> = []
+    pub parent: u64 = NO_NODE
+    pub text: str = ""
+}
+
+pub struct Document {
+    pub nodes: Vec<DomNode> = []
+    pub html_id: u64 = NO_NODE
+    pub head_id: u64 = NO_NODE
+    pub body_id: u64 = NO_NODE
+}
+
+pub struct ScriptRef {
+    pub node: u64 = NO_NODE
+    pub src: str = ""
+    pub code: str = ""
+}
+
+// ---- Small ASCII / URL-independent helpers ----
+
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn is_html_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+pub fn ci_match_at(s: str, at: u64, needle: str) -> bool {
+    let n: u64 = s.len()
+    let m: u64 = needle.len()
+    if at > n || m > n - at { return false }
+    let j: u64 = 0u64
+    while j < m {
+        if ascii_lower(s.byte(at + j)) != ascii_lower(needle.byte(j)) { return false }
+        j += 1u64
+    }
+    true
+}
+
+pub fn starts_with_ci(s: str, prefix: str) -> bool {
+    ci_match_at(s, 0u64, prefix)
+}
+
+pub fn ends_with_ci(s: str, suffix: str) -> bool {
+    let m: u64 = suffix.len()
+    if m > s.len() { return false }
+    ci_match_at(s, s.len() - m, suffix)
+}
+
+pub fn find_ci(s: str, from: u64, needle: str) -> Option<u64> {
+    let n: u64 = s.len()
+    let m: u64 = needle.len()
+    if m == 0u64 { return .Some(from) }
+    if from >= n || m > n - from { return .None }
+    let limit: u64 = n - m
+    let i: u64 = from
+    while i <= limit {
+        if ci_match_at(s, i, needle) { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn contains_ci(s: str, needle: str) -> bool {
+    match find_ci(s, 0u64, needle) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn slice_lower(s: str, start: u64, end: u64) -> str {
+    let out = std.text.Builder.with_capacity(end - start)
+    let i: u64 = start
+    while i < end && i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 128u8 {
+            out.push_byte(ascii_lower(b))
+        } else {
+            // Non-ASCII bytes are copied verbatim so UTF-8 stays intact.
+            out.push_byte(b & 0x7Fu8)
+        }
+        i += 1u64
+    }
+    out.finish()
+}
+
+pub fn collapse_ws(s: str) -> str {
+    let out = std.text.Builder.with_capacity(s.len())
+    let pending: bool = false
+    for ch in s.chars() {
+        if ch == 32u32 || ch == 9u32 || ch == 10u32 || ch == 13u32 || ch == 12u32 {
+            if out.len() > 0u64 { pending = true }
+        } else {
+            if pending {
+                out.push_byte(32u8)
+                pending = false
+            }
+            let _ = out.push_scalar(ch)
+        }
+    }
+    out.finish()
+}
+
+// ---- HTML entity decoding ----
+
+struct DecodedEntity {
+    text: str = ""
+    len: u64 = 0u64
+}
+
+priv fn is_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn hex_val(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_u32()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_u32()
+    } else {
+        (b - 87u8).to_u32()
+    }
+}
+
+priv fn entity_is(s: str, start: u64, end: u64, name: str) -> bool {
+    if end < start || end - start != name.len() { return false }
+    let j: u64 = 0u64
+    while j < name.len() {
+        if ascii_lower(s.byte(start + j)) != ascii_lower(name.byte(j)) { return false }
+        j += 1u64
+    }
+    true
+}
+
+priv fn decode_entity(s: str, at: u64) -> Option<DecodedEntity> {
+    let n: u64 = s.len()
+    if at >= n || s.byte(at) != 38u8 { return .None }
+    let semi: u64 = std.text.find_byte_in(s, at + 1u64, n, 59u8)
+    if semi >= n || semi <= at + 1u64 || semi - at > 12u64 { return .None }
+    let len: u64 = semi - at + 1u64
+    let start: u64 = at + 1u64
+    if s.byte(start) == 35u8 {
+        let p: u64 = start + 1u64
+        let cp: u32 = 0u32
+        let ok: bool = true
+        if p < semi && (s.byte(p) == 120u8 || s.byte(p) == 88u8) {
+            let i: u64 = p + 1u64
+            if i >= semi { ok = false }
+            while i < semi {
+                let b: u8 = s.byte(i)
+                if !is_hex(b) {
+                    ok = false
+                    break
+                }
+                cp = cp * 16u32 + hex_val(b)
+                if cp > 0x10FFFFu32 { cp = 0x10FFFFu32 }
+                i += 1u64
+            }
+        } else {
+            let i: u64 = p
+            if i >= semi { ok = false }
+            while i < semi {
+                let b: u8 = s.byte(i)
+                if b < 48u8 || b > 57u8 {
+                    ok = false
+                    break
+                }
+                cp = cp * 10u32 + (b - 48u8).to_u32()
+                if cp > 0x10FFFFu32 { cp = 0x10FFFFu32 }
+                i += 1u64
+            }
+        }
+        if !ok { return .None }
+        let out = std.text.Builder.new()
+        let _ = out.push_scalar(cp)
+        return .Some(DecodedEntity { text: out.finish(), len: len })
+    }
+    if entity_is(s, start, semi, "amp") { return .Some(DecodedEntity { text: "&", len: len }) }
+    if entity_is(s, start, semi, "lt") { return .Some(DecodedEntity { text: "<", len: len }) }
+    if entity_is(s, start, semi, "gt") { return .Some(DecodedEntity { text: ">", len: len }) }
+    if entity_is(s, start, semi, "quot") { return .Some(DecodedEntity { text: "\"", len: len }) }
+    if entity_is(s, start, semi, "apos") { return .Some(DecodedEntity { text: "'", len: len }) }
+    if entity_is(s, start, semi, "nbsp") { return .Some(DecodedEntity { text: " ", len: len }) }
+    if entity_is(s, start, semi, "mdash") { return .Some(DecodedEntity { text: "—", len: len }) }
+    if entity_is(s, start, semi, "ndash") { return .Some(DecodedEntity { text: "–", len: len }) }
+    if entity_is(s, start, semi, "hellip") { return .Some(DecodedEntity { text: "…", len: len }) }
+    if entity_is(s, start, semi, "copy") { return .Some(DecodedEntity { text: "©", len: len }) }
+    if entity_is(s, start, semi, "reg") { return .Some(DecodedEntity { text: "®", len: len }) }
+    if entity_is(s, start, semi, "laquo") { return .Some(DecodedEntity { text: "«", len: len }) }
+    if entity_is(s, start, semi, "raquo") { return .Some(DecodedEntity { text: "»", len: len }) }
+    if entity_is(s, start, semi, "times") { return .Some(DecodedEntity { text: "×", len: len }) }
+    if entity_is(s, start, semi, "middot") { return .Some(DecodedEntity { text: "·", len: len }) }
+    .None
+}
+
+pub fn decode_entities(s: str) -> str {
+    let n: u64 = s.len()
+    let out = std.text.Builder.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 38u8 {
+            match decode_entity(s, i) {
+                .Some(d) => {
+                    out.push_str(d.text)
+                    i += d.len
+                    continue
+                }
+                .None => {
+                    out.push_byte(38u8)
+                    i += 1u64
+                    continue
+                }
+            }
+        }
+        let k: u64 = std.text.find_byte_in(s, i, n, 38u8)
+        for ch in s[i..k].chars() {
+            let _ = out.push_scalar(ch)
+        }
+        i = k
+    }
+    out.finish()
+}
+
+// ---- DOM construction and mutation ----
+
+pub fn dom_new_document() -> Document {
+    let nodes: Vec<DomNode> = Vec.with_capacity(64u64)
+    nodes.push(DomNode { tag: "#document" })
+    Document { nodes: nodes }
+}
+
+pub fn dom_new_node(mut doc: Document, tag: str) -> u64 {
+    let id: u64 = doc.nodes.len()
+    doc.nodes.push(DomNode { tag: tag.clone() })
+    id
+}
+
+pub fn dom_new_text(mut doc: Document, text: str) -> u64 {
+    let id: u64 = doc.nodes.len()
+    doc.nodes.push(DomNode { tag: "#text", text: text.clone() })
+    id
+}
+
+pub fn dom_new_element(mut doc: Document, tag: str, attrs: Vec<Attr>) -> u64 {
+    let id: u64 = doc.nodes.len()
+    doc.nodes.push(DomNode { tag: tag.clone(), attrs: attrs.clone() })
+    id
+}
+
+pub fn dom_append_child(mut doc: Document, parent: u64, child: u64) {
+    if parent == NO_NODE || parent >= doc.nodes.len() || child >= doc.nodes.len() { return }
+    if parent == child { return }
+    let old: u64 = doc.nodes[child].parent
+    if old != NO_NODE && old < doc.nodes.len() {
+        let kids: u64 = doc.nodes[old].children.len()
+        let k: u64 = 0u64
+        while k < kids {
+            if doc.nodes[old].children[k] == child {
+                let _ = doc.nodes[old].children.remove(k) ?? 0u64
+                break
+            }
+            k += 1u64
+        }
+    }
+    doc.nodes[child].parent = parent
+    doc.nodes[parent].children.push(child)
+}
+
+pub fn dom_detach(mut doc: Document, child: u64) {
+    if child >= doc.nodes.len() { return }
+    let old: u64 = doc.nodes[child].parent
+    if old >= doc.nodes.len() { return }
+    let kids: u64 = doc.nodes[old].children.len()
+    let k: u64 = 0u64
+    while k < kids {
+        if doc.nodes[old].children[k] == child {
+            let _ = doc.nodes[old].children.remove(k) ?? 0u64
+            break
+        }
+        k += 1u64
+    }
+    doc.nodes[child].parent = NO_NODE
+}
+
+pub fn dom_clear_children(mut doc: Document, node: u64) {
+    if node >= doc.nodes.len() { return }
+    let kids: Vec<u64> = doc.nodes[node].children.clone()
+    for i in 0..kids.len() {
+        let c: u64 = kids[i]
+        if c < doc.nodes.len() { doc.nodes[c].parent = NO_NODE }
+    }
+    doc.nodes[node].children.clear()
+}
+
+pub fn dom_insert_before(mut doc: Document, parent: u64, child: u64, before: u64) {
+    if parent >= doc.nodes.len() || child >= doc.nodes.len() { return }
+    if before == NO_NODE {
+        dom_append_child(mut doc, parent, child)
+        return
+    }
+    dom_detach(mut doc, child)
+    let kids: u64 = doc.nodes[parent].children.len()
+    let mut_ix: u64 = kids
+    let k: u64 = 0u64
+    while k < kids {
+        if doc.nodes[parent].children[k] == before {
+            mut_ix = k
+            break
+        }
+        k += 1u64
+    }
+    if mut_ix >= kids {
+        dom_append_child(mut doc, parent, child)
+        return
+    }
+    doc.nodes[child].parent = parent
+    doc.nodes[parent].children.insert(mut_ix, child) ?? ()
+}
+
+pub fn dom_attr_index(doc: Document, node: u64, name: str) -> i64 {
+    if node >= doc.nodes.len() { return -1i64 }
+    let n: u64 = doc.nodes[node].attrs.len()
+    let i: u64 = 0u64
+    while i < n {
+        if ci_eq(doc.nodes[node].attrs[i].name, name) { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+pub fn ci_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn dom_get_attr(doc: Document, node: u64, name: str) -> Option<str> {
+    let ix: i64 = dom_attr_index(doc, node, name)
+    if ix < 0i64 { return .None }
+    .Some(doc.nodes[node].attrs[ix.to_u64()].value.clone())
+}
+
+pub fn dom_attr_str(doc: Document, node: u64, name: str) -> str {
+    match dom_get_attr(doc, node, name) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+pub fn dom_has_attr(doc: Document, node: u64, name: str) -> bool {
+    dom_attr_index(doc, node, name) >= 0i64
+}
+
+pub fn dom_set_attr(mut doc: Document, node: u64, name: str, value: str) {
+    if node >= doc.nodes.len() { return }
+    let ix: i64 = dom_attr_index(doc, node, name)
+    if ix >= 0i64 {
+        doc.nodes[node].attrs[ix.to_u64()].value = value.clone()
+    } else {
+        doc.nodes[node].attrs.push(Attr { name: slice_lower(name, 0u64, name.len()), value: value.clone() })
+    }
+}
+
+pub fn dom_remove_attr(mut doc: Document, node: u64, name: str) {
+    let ix: i64 = dom_attr_index(doc, node, name)
+    if ix >= 0i64 {
+        let _ = doc.nodes[node].attrs.remove(ix.to_u64()) ?? Attr { name: "", value: "" }
+    }
+}
+
+pub fn dom_has_class(doc: Document, node: u64, class_name: str) -> bool {
+    let cls: str = dom_attr_str(doc, node, "class")
+    let n: u64 = cls.len()
+    let m: u64 = class_name.len()
+    if m == 0u64 || m > n { return false }
+    let i: u64 = 0u64
+    while i + m <= n {
+        let ok_before: bool = i == 0u64 || is_html_space(cls.byte(i - 1u64))
+        let ok_after: bool = i + m == n || is_html_space(cls.byte(i + m))
+        if ok_before && ok_after && ci_match_at(cls, i, class_name) { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn dom_add_class(mut doc: Document, node: u64, class_name: str) {
+    if dom_has_class(doc, node, class_name) { return }
+    let cur: str = dom_attr_str(doc, node, "class")
+    if cur.len() == 0u64 {
+        dom_set_attr(mut doc, node, "class", class_name.clone())
+    } else {
+        dom_set_attr(mut doc, node, "class", "${cur} ${class_name}")
+    }
+}
+
+pub fn dom_remove_class(mut doc: Document, node: u64, class_name: str) {
+    let cls: str = dom_attr_str(doc, node, "class")
+    let out = std.text.Builder.with_capacity(cls.len())
+    let n: u64 = cls.len()
+    let m: u64 = class_name.len()
+    let i: u64 = 0u64
+    let wrote: bool = false
+    while i < n {
+        while i < n && is_html_space(cls.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let start: u64 = i
+        while i < n && !is_html_space(cls.byte(i)) { i += 1u64 }
+        let tok: str = cls[start..i]
+        let same: bool = tok.len() == m && ci_match_at(cls, start, class_name)
+        if !same {
+            if wrote { out.push_byte(32u8) }
+            out.push_str(tok)
+            wrote = true
+        }
+    }
+    if wrote {
+        dom_set_attr(mut doc, node, "class", out.finish())
+    } else {
+        dom_remove_attr(mut doc, node, "class")
+    }
+}
+
+pub fn dom_parent_element(doc: Document, node: u64) -> u64 {
+    if node >= doc.nodes.len() { return NO_NODE }
+    let p: u64 = doc.nodes[node].parent
+    if p == NO_NODE || p >= doc.nodes.len() { return NO_NODE }
+    if doc.nodes[p].tag == "#document" { return NO_NODE }
+    p
+}
+
+pub fn dom_is_element(doc: Document, node: u64) -> bool {
+    node < doc.nodes.len() && doc.nodes[node].tag != "#text" && doc.nodes[node].tag != "#document"
+}
+
+// ---- Text, HTML serialization, and queries ----
+
+pub fn dom_text_content(doc: Document, node: u64) -> str {
+    let out = std.text.Builder.new()
+    let stack: Vec<u64> = Vec.new()
+    stack.push(node)
+    while stack.len() > 0u64 {
+        let top: u64 = stack.len() - 1u64
+        let cur: u64 = stack[top]
+        stack.truncate(top)
+        if cur >= doc.nodes.len() { continue }
+        if doc.nodes[cur].tag == "#text" {
+            out.push_str(doc.nodes[cur].text)
+        } else {
+            let kids: u64 = doc.nodes[cur].children.len()
+            let k: u64 = kids
+            while k > 0u64 {
+                k -= 1u64
+                stack.push(doc.nodes[cur].children[k])
+            }
+        }
+    }
+    out.finish()
+}
+
+pub fn dom_set_text_content(mut doc: Document, node: u64, text: str) {
+    dom_clear_children(mut doc, node)
+    if text.len() > 0u64 {
+        let t: u64 = dom_new_text(mut doc, text.clone())
+        dom_append_child(mut doc, node, t)
+    }
+}
+
+pub fn dom_escape_text(mut out: std.text.Builder, s: str) {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b >= 128u8 {
+            let k: u64 = next_scalar_end(s, i)
+            out.push_str(s[i..k])
+            i = k
+            continue
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+pub fn dom_escape_attr(mut out: std.text.Builder, s: str) {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b >= 128u8 {
+            let k: u64 = next_scalar_end(s, i)
+            out.push_str(s[i..k])
+            i = k
+            continue
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+priv fn next_scalar_end(s: str, at: u64) -> u64 {
+    let n: u64 = s.len()
+    let mut_i: u64 = at + 1u64
+    while mut_i < n && (s.byte(mut_i) & 192u8) == 128u8 { mut_i += 1u64 }
+    mut_i
+}
+
+priv fn serialize_into(doc: Document, node: u64, mut out: std.text.Builder, depth: u64) {
+    if node >= doc.nodes.len() || depth > MAX_DOM_DEPTH { return }
+    if doc.nodes[node].tag == "#text" {
+        dom_escape_text(mut out, doc.nodes[node].text)
+        return
+    }
+    if doc.nodes[node].tag == "#document" {
+        for i in 0..doc.nodes[node].children.len() {
+            serialize_into(doc, doc.nodes[node].children[i], mut out, depth + 1u64)
+        }
+        return
+    }
+    out.push_byte(60u8)
+    out.push_str(doc.nodes[node].tag)
+    let attrs: u64 = doc.nodes[node].attrs.len()
+    for i in 0..attrs {
+        out.push_byte(32u8)
+        out.push_str(doc.nodes[node].attrs[i].name)
+        out.push_str("=\"")
+        dom_escape_attr(mut out, doc.nodes[node].attrs[i].value)
+        out.push_byte(34u8)
+    }
+    out.push_byte(62u8)
+    for i in 0..doc.nodes[node].children.len() {
+        serialize_into(doc, doc.nodes[node].children[i], mut out, depth + 1u64)
+    }
+    out.push_str("</")
+    out.push_str(doc.nodes[node].tag)
+    out.push_byte(62u8)
+}
+
+pub fn dom_inner_html(doc: Document, node: u64) -> str {
+    let out = std.text.Builder.new()
+    if node < doc.nodes.len() {
+        for i in 0..doc.nodes[node].children.len() {
+            serialize_into(doc, doc.nodes[node].children[i], mut out, 0u64)
+        }
+    }
+    out.finish()
+}
+
+pub fn dom_set_inner_html(mut doc: Document, node: u64, html: str) {
+    dom_clear_children(mut doc, node)
+    parse_html_fragment(mut doc, node, html)
+}
+
+/// Pre-order list of all element node ids under `root` (including `root` if it is an element).
+pub fn dom_elements_under(doc: Document, root: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(64u64)
+    if root >= doc.nodes.len() { return out }
+    let stack: Vec<u64> = Vec.new()
+    stack.push(root)
+    while stack.len() > 0u64 {
+        let top: u64 = stack.len() - 1u64
+        let cur: u64 = stack[top]
+        stack.truncate(top)
+        if cur >= doc.nodes.len() { continue }
+        if cur != root && doc.nodes[cur].tag == "#text" { continue }
+        out.push(cur)
+        let kids: u64 = doc.nodes[cur].children.len()
+        let k: u64 = kids
+        while k > 0u64 {
+            k -= 1u64
+            stack.push(doc.nodes[cur].children[k])
+        }
+    }
+    out
+}
+
+pub fn dom_find_first_tag(doc: Document, root: u64, tag: str) -> u64 {
+    let els: Vec<u64> = dom_elements_under(doc, root)
+    for i in 0..els.len() {
+        let id: u64 = els[i]
+        if ci_eq(doc.nodes[id].tag, tag) { return id }
+    }
+    NO_NODE
+}
+
+pub fn dom_find_by_id(doc: Document, root: u64, id_value: str) -> u64 {
+    let els: Vec<u64> = dom_elements_under(doc, root)
+    for i in 0..els.len() {
+        let id: u64 = els[i]
+        if id_value.len() > 0u64 && dom_attr_str(doc, id, "id") == id_value { return id }
+    }
+    NO_NODE
+}
+
+pub fn dom_document_title(doc: Document) -> str {
+    let t: u64 = dom_find_first_tag(doc, 0u64, "title")
+    if t == NO_NODE { return "" }
+    let raw: str = dom_text_content(doc, t)
+    collapse_ws(raw)
+}
+
+pub fn dom_set_title(mut doc: Document, title: str) {
+    let t: u64 = dom_find_first_tag(doc, 0u64, "title")
+    if t != NO_NODE {
+        dom_set_text_content(mut doc, t, title.clone())
+        return
+    }
+    let parent: u64 = if doc.head_id != NO_NODE { doc.head_id } else { 0u64 }
+    let el: u64 = dom_new_element(mut doc, "title", Vec.new())
+    dom_append_child(mut doc, parent, el)
+    let tn: u64 = dom_new_text(mut doc, title.clone())
+    dom_append_child(mut doc, el, tn)
+}
+
+// ---- Parsing ----
+
+pub fn tag_end(s: str, from: u64) -> u64 {
+    let n: u64 = s.len()
+    let i: u64 = from
+    let quote: u8 = 0u8
+    while i < n {
+        let b: u8 = s.byte(i)
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+        } else if b == 34u8 || b == 39u8 {
+            quote = b
+        } else if b == 62u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+pub fn tag_name_bounds(s: str, from: u64, to: u64) -> (bool, u64, u64) {
+    let p: u64 = from
+    let closing: bool = false
+    if p < to && s.byte(p) == 47u8 {
+        closing = true
+        p += 1u64
+    }
+    while p < to && is_html_space(s.byte(p)) { p += 1u64 }
+    let start: u64 = p
+    while p < to {
+        let b: u8 = s.byte(p)
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 58u8 || b == 95u8 {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    (closing, start, p)
+}
+
+priv fn parse_attrs(s: str, from: u64, to: u64) -> Vec<Attr> {
+    let out: Vec<Attr> = Vec.new()
+    let p: u64 = from
+    while p < to {
+        let loop_start: u64 = p
+        while p < to && (is_html_space(s.byte(p)) || s.byte(p) == 47u8) { p += 1u64 }
+        if p >= to { break }
+        let name_start: u64 = p
+        while p < to {
+            let b: u8 = s.byte(p)
+            if is_html_space(b) || b == 61u8 || b == 47u8 { break }
+            p += 1u64
+        }
+        let name_end: u64 = p
+        if name_end == name_start {
+            p += 1u64
+            continue
+        }
+        let name: str = slice_lower(s, name_start, name_end)
+        let value: str = ""
+        while p < to && is_html_space(s.byte(p)) { p += 1u64 }
+        if p < to && s.byte(p) == 61u8 {
+            p += 1u64
+            while p < to && is_html_space(s.byte(p)) { p += 1u64 }
+            if p < to {
+                let quote: u8 = s.byte(p)
+                if quote == 34u8 || quote == 39u8 {
+                    p += 1u64
+                    let vs: u64 = p
+                    while p < to && s.byte(p) != quote { p += 1u64 }
+                    let ve: u64 = p
+                    if p < to { p += 1u64 }
+                    value = decode_entities(s[vs..ve].clone())
+                } else {
+                    let vs: u64 = p
+                    while p < to && !is_html_space(s.byte(p)) && s.byte(p) != 62u8 { p += 1u64 }
+                    value = decode_entities(s[vs..p].clone())
+                }
+            }
+        }
+        if name.len() > 0u64 {
+            out.push(Attr { name: name, value: value })
+        }
+        if p == loop_start { p += 1u64 }
+    }
+    out
+}
+
+priv fn is_void_tag(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed"
+        || tag == "hr" || tag == "img" || tag == "input" || tag == "link" || tag == "meta"
+        || tag == "param" || tag == "source" || tag == "track" || tag == "wbr"
+}
+
+priv fn is_raw_text_tag(tag: str) -> bool {
+    tag == "script" || tag == "style" || tag == "title" || tag == "textarea"
+}
+
+priv fn is_blockish_for_p(tag: str) -> bool {
+    tag == "p" || tag == "div" || tag == "ul" || tag == "ol" || tag == "table"
+        || tag == "section" || tag == "article" || tag == "header" || tag == "footer"
+        || tag == "main" || tag == "nav" || tag == "aside" || tag == "form" || tag == "pre"
+        || tag == "blockquote" || tag == "hr" || tag == "h1" || tag == "h2" || tag == "h3"
+        || tag == "h4" || tag == "h5" || tag == "h6" || tag == "li"
+}
+
+priv fn stack_top(doc: Document, stack: Vec<u64>) -> u64 {
+    if stack.len() == 0u64 { return 0u64 }
+    stack[stack.len() - 1u64]
+}
+
+/// Pops the stack down to and including the matching `tag`; returns false when absent.
+priv fn pop_to_tag(doc: Document, mut stack: Vec<u64>, tag: str) -> bool {
+    let k: u64 = stack.len()
+    if k == 0u64 { return false }
+    let mut_i: u64 = k
+    let found: bool = false
+    while mut_i > 1u64 {
+        mut_i -= 1u64
+        let id: u64 = stack[mut_i]
+        if id < doc.nodes.len() && ci_eq(doc.nodes[id].tag, tag) {
+            found = true
+            break
+        }
+    }
+    if found {
+        stack.truncate(mut_i)
+    }
+    found
+}
+
+/// Finds the nearest open `tag` within a boundary set; never pops the boundary or root.
+priv fn pop_implied_li(doc: Document, mut stack: Vec<u64>) {
+    let k: u64 = stack.len()
+    if k == 0u64 { return }
+    let mut_i: u64 = k
+    while mut_i > 1u64 {
+        mut_i -= 1u64
+        let id: u64 = stack[mut_i]
+        if id >= doc.nodes.len() { return }
+        let t: str = doc.nodes[id].tag
+        if t == "li" {
+            stack.truncate(mut_i)
+            return
+        }
+        if t == "ul" || t == "ol" || t == "body" || t == "html" || t == "table" || t == "div" {
+            return
+        }
+    }
+}
+
+priv fn pop_implied_cell(doc: Document, mut stack: Vec<u64>, cell: str) {
+    let k: u64 = stack.len()
+    if k == 0u64 { return }
+    let id: u64 = stack[k - 1u64]
+    if id < doc.nodes.len() && ci_eq(doc.nodes[id].tag, cell) {
+        stack.truncate(k - 1u64)
+    }
+}
+
+pub fn parse_html_core(mut doc: Document, mut stack: Vec<u64>, html: str, allow_wrappers: bool) {
+    let n: u64 = html.len()
+    let i: u64 = 0u64
+    while i < n {
+        if doc.nodes.len() >= MAX_DOM_NODES { break }
+        let b: u8 = html.byte(i)
+        if b != 60u8 {
+            // Text run up to the next '<'
+            let k: u64 = std.text.find_byte_in(html, i, n, 60u8)
+            let raw: str = decode_entities(html[i..k].clone())
+            if raw.len() > 0u64 {
+                let tn: u64 = dom_new_text(mut doc, raw)
+                let parent: u64 = stack_top(doc, stack)
+                dom_append_child(mut doc, parent, tn)
+            }
+            i = k
+            continue
+        }
+        // Comment
+        if i + 3u64 < n && html.byte(i + 1u64) == 33u8 && html.byte(i + 2u64) == 45u8 && html.byte(i + 3u64) == 45u8 {
+            match std.text.find_sub_in(html, i + 4u64, n, "-->") {
+                .Some(k) => { i = k + 3u64 }
+                .None => { i = n }
+            }
+            continue
+        }
+        let j: u64 = tag_end(html, i + 1u64)
+        if j >= n { break }
+        let (closing, ns, ne) = tag_name_bounds(html, i + 1u64, j)
+        if ne <= ns {
+            i = j + 1u64
+            continue
+        }
+        let tag: str = slice_lower(html, ns, ne)
+        if closing {
+            if tag == "p" || tag == "li" || tag == "td" || tag == "th" || tag == "tr"
+                || tag == "option" || tag == "dt" || tag == "dd" || is_void_tag(tag) == false {
+                let _ = pop_to_tag(doc, mut stack, tag)
+            }
+            i = j + 1u64
+            continue
+        }
+        // Doctype / processing instruction
+        if html.byte(i + 1u64) == 33u8 || html.byte(i + 1u64) == 63u8 {
+            i = j + 1u64
+            continue
+        }
+        let self_closing: bool = j > i + 1u64 && html.byte(j - 1u64) == 47u8
+        let attrs: Vec<Attr> = parse_attrs(html, ne, j)
+        // Implied end tags for common HTML omission patterns.
+        if tag == "li" { pop_implied_li(doc, mut stack) }
+        if tag == "p" || is_blockish_for_p(tag) {
+            let top: u64 = stack_top(doc, stack)
+            if top > 0u64 && top < doc.nodes.len() && doc.nodes[top].tag == "p" {
+                stack.truncate(stack.len() - 1u64)
+            }
+        }
+        if tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot" {
+            pop_implied_cell(doc, mut stack, "td")
+            pop_implied_cell(doc, mut stack, "th")
+            pop_implied_cell(doc, mut stack, "tr")
+        }
+        if tag == "td" || tag == "th" {
+            pop_implied_cell(doc, mut stack, "td")
+            pop_implied_cell(doc, mut stack, "th")
+        }
+        if tag == "option" {
+            pop_implied_cell(doc, mut stack, "option")
+        }
+        if tag == "dt" || tag == "dd" {
+            pop_implied_cell(doc, mut stack, "dt")
+            pop_implied_cell(doc, mut stack, "dd")
+        }
+        let parent: u64 = stack_top(doc, stack)
+        let el: u64 = dom_new_element(mut doc, tag, attrs)
+        dom_append_child(mut doc, parent, el)
+
+        if is_raw_text_tag(tag) {
+            let close_needle: str = "</${tag}"
+            let content_end: u64 = match find_ci(html, j + 1u64, close_needle) {
+                .Some(k) => k,
+                .None => n,
+            }
+            let raw_slice: str = html[j + 1u64..content_end].clone()
+            let raw_text: str = if tag == "script" || tag == "style" {
+                raw_slice
+            } else {
+                decode_entities(raw_slice)
+            }
+            if raw_text.len() > 0u64 {
+                let tn: u64 = dom_new_text(mut doc, raw_text)
+                dom_append_child(mut doc, el, tn)
+            }
+            if content_end < n {
+                let close_end: u64 = tag_end(html, content_end + 1u64)
+                i = if close_end < n { close_end + 1u64 } else { n }
+            } else {
+                i = n
+            }
+            continue
+        }
+        if !is_void_tag(tag) && !self_closing {
+            stack.push(el)
+        }
+        i = j + 1u64
+    }
+    if allow_wrappers {
+        // Nothing extra: wrappers are located below.
+    }
+}
+
+pub fn parse_html_document(html: str) -> Document {
+    let doc: Document = dom_new_document()
+    let stack: Vec<u64> = Vec.with_capacity(16u64)
+    stack.push(0u64)
+    parse_html_core(mut doc, mut stack, html, true)
+    let n: u64 = doc.nodes.len()
+    let i: u64 = 1u64
+    while i < n {
+        let t: str = doc.nodes[i].tag
+        if doc.html_id == NO_NODE && t == "html" { doc.html_id = i }
+        if doc.head_id == NO_NODE && t == "head" { doc.head_id = i }
+        if doc.body_id == NO_NODE && t == "body" { doc.body_id = i }
+        i += 1u64
+    }
+    if doc.html_id == NO_NODE { doc.html_id = 0u64 }
+    if doc.head_id == NO_NODE { doc.head_id = 0u64 }
+    if doc.body_id == NO_NODE { doc.body_id = 0u64 }
+    doc
+}
+
+pub fn parse_html_fragment(mut doc: Document, parent: u64, html: str) {
+    let stack: Vec<u64> = Vec.with_capacity(8u64)
+    stack.push(parent)
+    parse_html_core(mut doc, mut stack, html, false)
+}
+
+// ---- Collectors ----
+
+pub fn collect_style_texts(doc: Document) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let els: Vec<u64> = dom_elements_under(doc, 0u64)
+    for i in 0..els.len() {
+        let id: u64 = els[i]
+        if doc.nodes[id].tag == "style" {
+            out.push(dom_text_content(doc, id))
+        }
+    }
+    out
+}
+
+pub fn collect_stylesheet_links(doc: Document) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let els: Vec<u64> = dom_elements_under(doc, 0u64)
+    for i in 0..els.len() {
+        let id: u64 = els[i]
+        if doc.nodes[id].tag != "link" { continue }
+        let rel: str = dom_attr_str(doc, id, "rel")
+        let href: str = dom_attr_str(doc, id, "href")
+        if href.len() > 0u64 && contains_ci(rel, "stylesheet") {
+            out.push(href.clone())
+        }
+    }
+    out
+}
+
+pub fn collect_scripts(doc: Document) -> Vec<ScriptRef> {
+    let out: Vec<ScriptRef> = Vec.new()
+    let els: Vec<u64> = dom_elements_under(doc, 0u64)
+    for i in 0..els.len() {
+        let id: u64 = els[i]
+        if doc.nodes[id].tag != "script" { continue }
+        let ty: str = dom_attr_str(doc, id, "type")
+        if ty.len() > 0u64 && !contains_ci(ty, "javascript") && !contains_ci(ty, "ecmascript") && !contains_ci(ty, "module") {
+            continue
+        }
+        let src: str = dom_attr_str(doc, id, "src")
+        if src.len() > 0u64 {
+            out.push(ScriptRef { node: id, src: src, code: "" })
+        } else {
+            out.push(ScriptRef { node: id, src: "", code: dom_text_content(doc, id) })
+        }
+    }
+    out
+}
+
+pub fn collect_image_nodes(doc: Document) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let els: Vec<u64> = dom_elements_under(doc, 0u64)
+    for i in 0..els.len() {
+        let id: u64 = els[i]
+        if doc.nodes[id].tag == "img" {
+            out.push(id)
+        }
+    }
+    out
+}
+
+pub fn dom_outer_html(doc: Document, node: u64) -> str {
+    let out = std.text.Builder.new()
+    serialize_into(doc, node, mut out, 0u64)
+    out.finish()
+}

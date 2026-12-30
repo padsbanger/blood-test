@@ -1,0 +1,1745 @@
+/// Property access, method dispatch, DOM bindings, and event dispatch for the JS engine.
+namespace browser
+
+priv fn js_upper_str(s: str) -> str {
+    let out = std.text.Builder.with_capacity(s.len())
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+            i += 1u64
+        } else if b >= 128u8 {
+            let sl: u64 = std.text.scalar_len(b)
+            let e: u64 = if i + sl <= n { i + sl } else { n }
+            out.push_str(s[i..e])
+            i = e
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.finish()
+}
+
+priv fn js_lower_str(s: str) -> str {
+    let out = std.text.Builder.with_capacity(s.len())
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+            i += 1u64
+        } else if b >= 128u8 {
+            let sl: u64 = std.text.scalar_len(b)
+            let e: u64 = if i + sl <= n { i + sl } else { n }
+            out.push_str(s[i..e])
+            i = e
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.finish()
+}
+
+pub fn js_dom_wrap(mut rt: JsRuntime, doc: Document, node: u64) -> JsValue {
+    if node == NO_NODE || node >= doc.nodes.len() { return js_undef() }
+    while rt.dom_refs.len() <= node { rt.dom_refs.push(JS_NONE) }
+    let existing: u64 = rt.dom_refs[node]
+    if existing != JS_NONE && existing < rt.objs.len() {
+        return js_obj(existing)
+    }
+    let id: u64 = js_new_obj(mut rt, OBJ_ELEMENT)
+    rt.objs[id].node = node
+    rt.dom_refs[node] = id
+    js_obj(id)
+}
+
+fn js_wrap_or_null(mut rt: JsRuntime, doc: Document, node: u64) -> JsValue {
+    if node == NO_NODE { js_null() } else { js_dom_wrap(mut rt, doc, node) }
+}
+
+fn js_wrap_array(mut rt: JsRuntime, doc: Document, nodes: Vec<u64>) -> JsValue {
+    let id: u64 = js_new_obj(mut rt, OBJ_ARRAY)
+    for i in 0..nodes.len() {
+        let w: JsValue = js_dom_wrap(mut rt, doc, nodes[i])
+        rt.objs[id].array.push(w)
+    }
+    js_obj(id)
+}
+
+priv fn js_obj_prop_get(rt: JsRuntime, id: u64, name: str) -> Option<JsValue> {
+    if id >= rt.objs.len() { return .None }
+    for i in 0..rt.objs[id].props.len() {
+        if rt.objs[id].props[i].name == name {
+            return .Some(rt.objs[id].props[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn js_obj_prop_set(mut rt: JsRuntime, id: u64, name: str, value: JsValue) {
+    if id >= rt.objs.len() { return }
+    for i in 0..rt.objs[id].props.len() {
+        if rt.objs[id].props[i].name == name {
+            rt.objs[id].props[i].value = value.clone()
+            return
+        }
+    }
+    rt.objs[id].props.push(JsProp { name: name.clone(), value: value.clone() })
+}
+
+priv fn js_parse_index(name: str) -> Option<u64> {
+    let n: u64 = name.len()
+    if n == 0u64 || n > 12u64 { return .None }
+    let v: u64 = 0u64
+    for i in 0..n {
+        let b: u8 = name.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        v = v * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(v)
+}
+
+pub fn js_make_array(mut rt: JsRuntime, items: Vec<JsValue>) -> JsValue {
+    let id: u64 = js_new_obj(mut rt, OBJ_ARRAY)
+    for i in 0..items.len() {
+        rt.objs[id].array.push(items[i].clone())
+    }
+    js_obj(id)
+}
+
+// ---- String helpers ----
+
+priv fn js_str_char_at(s: str, idx: i64) -> str {
+    if idx < 0i64 { return "" }
+    let want: u64 = idx.to_u64()
+    let pos: u64 = 0u64
+    for ch in s.chars() {
+        if pos == want {
+            let out = std.text.Builder.new()
+            let _ = out.push_scalar(ch)
+            return out.finish()
+        }
+        pos += 1u64
+    }
+    ""
+}
+
+priv fn js_str_char_code_at(s: str, idx: i64) -> f64 {
+    if idx < 0i64 { return std.f64.NAN }
+    let want: u64 = idx.to_u64()
+    let pos: u64 = 0u64
+    for ch in s.chars() {
+        if pos == want { return ch.to_f64() }
+        pos += 1u64
+    }
+    std.f64.NAN
+}
+
+priv fn js_str_slice_chars(s: str, start_i: i64, end_i: i64) -> str {
+    let count: u64 = std.text.char_count(s)
+    let mut_s: i64 = start_i
+    let mut_e: i64 = end_i
+    if mut_s < 0i64 { mut_s += count.to_i64() }
+    if mut_e < 0i64 { mut_e += count.to_i64() }
+    if mut_s < 0i64 { mut_s = 0i64 }
+    if mut_e < 0i64 { mut_e = 0i64 }
+    if mut_s > count.to_i64() { mut_s = count.to_i64() }
+    if mut_e > count.to_i64() { mut_e = count.to_i64() }
+    if mut_e <= mut_s { return "" }
+    let out = std.text.Builder.with_capacity(s.len())
+    let pos: u64 = 0u64
+    for ch in s.chars() {
+        if pos >= mut_s.to_u64() && pos < mut_e.to_u64() {
+            let _ = out.push_scalar(ch)
+        }
+        pos += 1u64
+    }
+    out.finish()
+}
+
+priv fn js_str_find(s: str, sub: str, from: u64) -> i64 {
+    if from > s.len() { return -1i64 }
+    match std.text.find_sub_in(s, from, s.len(), sub) {
+        .Some(k) => k.to_i64(),
+        .None => -1i64,
+    }
+}
+
+priv fn js_str_replace(s: str, old: str, new_s: str, all: bool) -> str {
+    if old.len() == 0u64 {
+        return "${new_s}${s}"
+    }
+    let out = std.text.Builder.with_capacity(s.len())
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    let mut_found: bool = false
+    while i <= n {
+        let hit: i64 = js_str_find(s, old, i)
+        if hit < 0i64 {
+            out.push_str(s[i..n])
+            break
+        }
+        if mut_found && !all {
+            out.push_str(s[i..n])
+            break
+        }
+        let at: u64 = hit.to_u64()
+        out.push_str(s[i..at])
+        out.push_str(new_s)
+        i = at + old.len()
+        mut_found = true
+        if !all { continue }
+        if i > n { break }
+    }
+    out.finish()
+}
+
+priv fn js_repeat_str(s: str, n: u64) -> str {
+    let out = std.text.Builder.with_capacity(s.len() * n)
+    for i in 0..n { out.push_str(s) }
+    out.finish()
+}
+
+priv fn js_arg_str(rt: JsRuntime, args: Vec<JsValue>, i: u64) -> str {
+    if i < args.len() { js_to_str(rt, args[i]) } else { "" }
+}
+
+priv fn js_arg_num(rt: JsRuntime, args: Vec<JsValue>, i: u64, def: f64) -> f64 {
+    if i < args.len() { js_to_num(args[i]) } else { def }
+}
+
+// ---- Inline style manipulation ----
+
+priv fn js_style_css_name(name: str) -> str {
+    let out = std.text.Builder.with_capacity(name.len() + 4u64)
+    let n: u64 = name.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = name.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            if i > 0u64 { out.push_byte(45u8) }
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.finish()
+}
+
+priv fn js_style_get(doc: Document, node: u64, css_name: str) -> str {
+    let style_text: str = dom_attr_str(doc, node, "style")
+    if style_text.len() == 0u64 { return "" }
+    let decls: Vec<CssDecl> = parse_inline_style(style_text)
+    for i in 0..decls.len() {
+        if ci_eq(decls[i].prop, css_name) { return decls[i].value.clone() }
+    }
+    ""
+}
+
+priv fn js_style_set(mut doc: Document, node: u64, css_name: str, value: str) {
+    let style_text: str = dom_attr_str(doc, node, "style")
+    let decls: Vec<CssDecl> = parse_inline_style(style_text)
+    let out = std.text.Builder.with_capacity(style_text.len() + css_name.len() + value.len() + 8u64)
+    let found: bool = false
+    for i in 0..decls.len() {
+        if ci_eq(decls[i].prop, css_name) {
+            found = true
+            if value.len() > 0u64 {
+                out.push_str(css_name)
+                out.push_str(": ")
+                out.push_str(value)
+                out.push_byte(59u8)
+                out.push_byte(32u8)
+            }
+        } else {
+            out.push_str(decls[i].prop)
+            out.push_str(": ")
+            out.push_str(decls[i].value)
+            out.push_byte(59u8)
+            out.push_byte(32u8)
+        }
+    }
+    if !found && value.len() > 0u64 {
+        out.push_str(css_name)
+        out.push_str(": ")
+        out.push_str(value)
+        out.push_byte(59u8)
+        out.push_byte(32u8)
+    }
+    let joined: str = out.finish()
+    if joined.len() == 0u64 {
+        dom_remove_attr(mut doc, node, "style")
+    } else {
+        dom_set_attr(mut doc, node, "style", joined)
+    }
+}
+
+// ---- Property reads ----
+
+priv fn js_dom_get_prop(mut rt: JsRuntime, doc: Document, node: u64, name: str) -> JsValue fails { JsError } {
+    if node >= doc.nodes.len() { return js_undef() }
+    let tag: str = doc.nodes[node].tag
+    if name == "tagName" || name == "nodeName" {
+        if tag == "#text" { return js_str("#text") }
+        return js_str(js_upper_str(tag))
+    }
+    if name == "nodeType" {
+        if tag == "#text" { return js_num(3.0) }
+        return js_num(1.0)
+    }
+    if name == "id" { return js_str(dom_attr_str(doc, node, "id")) }
+    if name == "className" { return js_str(dom_attr_str(doc, node, "class")) }
+    if name == "textContent" || name == "innerText" { return js_str(dom_text_content(doc, node)) }
+    if name == "innerHTML" { return js_str(dom_inner_html(doc, node)) }
+    if name == "outerHTML" { return js_str(dom_outer_html(doc, node)) }
+    if name == "style" {
+        let sid: u64 = js_new_obj(mut rt, OBJ_STYLE)
+        rt.objs[sid].node = node
+        return js_obj(sid)
+    }
+    if name == "classList" {
+        let cid: u64 = js_new_obj(mut rt, OBJ_CLASSLIST)
+        rt.objs[cid].node = node
+        return js_obj(cid)
+    }
+    if name == "children" {
+        let out: Vec<u64> = Vec.new()
+        for i in 0..doc.nodes[node].children.len() {
+            let c: u64 = doc.nodes[node].children[i]
+            if c < doc.nodes.len() && doc.nodes[c].tag != "#text" { out.push(c) }
+        }
+        return js_wrap_array(mut rt, doc, out)
+    }
+    if name == "childNodes" {
+        let out: Vec<u64> = doc.nodes[node].children.clone()
+        return js_wrap_array(mut rt, doc, out)
+    }
+    if name == "firstChild" {
+        if doc.nodes[node].children.len() == 0u64 { return js_null() }
+        return js_dom_wrap(mut rt, doc, doc.nodes[node].children[0])
+    }
+    if name == "lastChild" {
+        let n: u64 = doc.nodes[node].children.len()
+        if n == 0u64 { return js_null() }
+        return js_dom_wrap(mut rt, doc, doc.nodes[node].children[n - 1u64])
+    }
+    if name == "firstElementChild" || name == "lastElementChild" {
+        let idx: i64 = if name == "firstElementChild" { 0i64 } else { -1i64 }
+        for i in 0..doc.nodes[node].children.len() {
+            let real: u64 = if idx < 0i64 { doc.nodes[node].children.len() - 1u64 - i } else { i }
+            let c: u64 = doc.nodes[node].children[real]
+            if c < doc.nodes.len() && doc.nodes[c].tag != "#text" { return js_dom_wrap(mut rt, doc, c) }
+        }
+        return js_null()
+    }
+    if name == "parentNode" {
+        let p: u64 = doc.nodes[node].parent
+        if p == NO_NODE { return js_null() }
+        return js_dom_wrap(mut rt, doc, p)
+    }
+    if name == "parentElement" {
+        let p: u64 = dom_parent_element(doc, node)
+        if p == NO_NODE { return js_null() }
+        return js_dom_wrap(mut rt, doc, p)
+    }
+    if name == "nextSibling" || name == "previousSibling" || name == "nextElementSibling" || name == "previousElementSibling" {
+        let p: u64 = doc.nodes[node].parent
+        if p == NO_NODE || p >= doc.nodes.len() { return js_null() }
+        let elem_only: bool = name == "nextElementSibling" || name == "previousElementSibling"
+        let forward: bool = name == "nextSibling" || name == "nextElementSibling"
+        let kids: u64 = doc.nodes[p].children.len()
+        let found: i64 = -1i64
+        for i in 0..kids {
+            if doc.nodes[p].children[i] == node { found = i.to_i64(); break }
+        }
+        if found < 0i64 { return js_null() }
+        let mut_i: i64 = found
+        while true {
+            mut_i = if forward { mut_i + 1i64 } else { mut_i - 1i64 }
+            if mut_i < 0i64 || mut_i >= kids.to_i64() { return js_null() }
+            let c: u64 = doc.nodes[p].children[mut_i.to_u64()]
+            if !elem_only || (c < doc.nodes.len() && doc.nodes[c].tag != "#text") {
+                return js_dom_wrap(mut rt, doc, c)
+            }
+        }
+    }
+    if name == "value" { return js_str(dom_attr_str(doc, node, "value")) }
+    if name == "checked" { return js_bool(dom_has_attr(doc, node, "checked")) }
+    if name == "disabled" { return js_bool(dom_has_attr(doc, node, "disabled")) }
+    if name == "selected" { return js_bool(dom_has_attr(doc, node, "selected")) }
+    if name == "href" || name == "src" || name == "alt" || name == "title" || name == "type"
+        || name == "name" || name == "placeholder" || name == "target" || name == "rel"
+        || name == "action" || name == "method" || name == "width" || name == "height"
+        || name == "lang" || name == "role" {
+        return js_str(dom_attr_str(doc, node, name))
+    }
+    if name == "dataset" {
+        let id: u64 = js_new_obj(mut rt, OBJ_PLAIN)
+        return js_obj(id)
+    }
+    if node < rt.dom_refs.len() {
+        let wrap_id: u64 = rt.dom_refs[node]
+        if wrap_id != JS_NONE {
+            return match js_obj_prop_get(rt, wrap_id, name) {
+                .Some(v) => v,
+                .None => js_undef(),
+            }
+        }
+    }
+    js_undef()
+}
+
+pub fn js_get_prop(mut rt: JsRuntime, doc: Document, obj_val: JsValue, name: str) -> JsValue fails { JsError } {
+    if obj_val.kind == V_STR {
+        if name == "length" { return js_num(std.text.char_count(obj_val.text).to_f64()) }
+        return js_undef()
+    }
+    if obj_val.kind != V_OBJ { return js_undef() }
+    if obj_val.obj >= rt.objs.len() { return js_undef() }
+    let kind: u8 = rt.objs[obj_val.obj].kind
+    if kind == OBJ_ELEMENT {
+        let node: u64 = rt.objs[obj_val.obj].node
+        return js_dom_get_prop(mut rt, doc, node, name)?
+    }
+    if kind == OBJ_ARRAY {
+        if name == "length" { return js_num(rt.objs[obj_val.obj].array.len().to_f64()) }
+        match js_parse_index(name) {
+            .Some(ix) => {
+                if ix < rt.objs[obj_val.obj].array.len() {
+                    return rt.objs[obj_val.obj].array[ix].clone()
+                }
+                return js_undef()
+            }
+            .None => {}
+        }
+        return match js_obj_prop_get(rt, obj_val.obj, name) {
+            .Some(v) => v,
+            .None => js_undef(),
+        }
+    }
+    if kind == OBJ_DOCUMENT {
+        if name == "title" { return js_str(dom_document_title(doc)) }
+        if name == "body" {
+            let b: u64 = doc.body_id
+            return js_wrap_or_null(mut rt, doc, b)
+        }
+        if name == "head" {
+            let h: u64 = doc.head_id
+            return js_wrap_or_null(mut rt, doc, h)
+        }
+        if name == "documentElement" {
+            let h: u64 = doc.html_id
+            return js_wrap_or_null(mut rt, doc, h)
+        }
+        if name == "URL" { return js_str(rt.base_url.clone()) }
+        if name == "location" { return js_obj(rt.location_obj) }
+        if name == "readyState" { return js_str("complete") }
+        if name == "compatMode" { return js_str("CSS1Compat") }
+        if name == "characterSet" || name == "charset" { return js_str("UTF-8") }
+        if name == "cookie" { return js_str("") }
+        return js_undef()
+    }
+    if kind == OBJ_LOCATION {
+        return js_location_get(rt, name)
+    }
+    if kind == OBJ_STYLE {
+        let node: u64 = rt.objs[obj_val.obj].node
+        if node >= doc.nodes.len() { return js_str("") }
+        if name == "cssText" { return js_str(dom_attr_str(doc, node, "style")) }
+        let css_name: str = js_style_css_name(name)
+        return js_str(js_style_get(doc, node, css_name))
+    }
+    if kind == OBJ_EVENT {
+        if name == "type" {
+            return match js_obj_prop_get(rt, obj_val.obj, "type") { .Some(v) => v, .None => js_str("") }
+        }
+        if name == "defaultPrevented" {
+            let ix: u64 = rt.objs[obj_val.obj].event_ix
+            if ix < rt.events.len() { return js_bool(rt.events[ix]) }
+            return js_bool(false)
+        }
+        return match js_obj_prop_get(rt, obj_val.obj, name) {
+            .Some(v) => v,
+            .None => js_undef(),
+        }
+    }
+    if kind == OBJ_WINDOW {
+        if name == "document" { return js_obj(rt.doc_obj) }
+        if name == "location" { return js_obj(rt.location_obj) }
+        if name == "console" { return js_obj(rt.console_obj) }
+        if name == "navigator" { return js_obj(rt.navigator_obj) }
+        if name == "innerWidth" { return js_num(1040.0) }
+        if name == "innerHeight" { return js_num(740.0) }
+        if name == "onload" || name == "onclick" || name == "onresize" {
+            return match js_obj_prop_get(rt, obj_val.obj, name) { .Some(v) => v, .None => js_undef() }
+        }
+        return match js_obj_prop_get(rt, obj_val.obj, name) { .Some(v) => v, .None => js_undef() }
+    }
+    if kind == OBJ_MATH {
+        if name == "PI" { return js_num(3.141592653589793) }
+        if name == "E" { return js_num(2.718281828459045) }
+        if name == "LN2" { return js_num(0.6931471805599453) }
+        if name == "LN10" { return js_num(2.302585092994046) }
+        if name == "SQRT2" { return js_num(1.4142135623730951) }
+        return js_undef()
+    }
+    if kind == OBJ_NAVIGATOR {
+        if name == "userAgent" { return js_str("Mozilla/5.0 (compatible; BloodBrowser/0.1)") }
+        if name == "language" { return js_str("en-US") }
+        if name == "platform" { return js_str("windows") }
+        if name == "onLine" { return js_bool(true) }
+        return js_undef()
+    }
+    return match js_obj_prop_get(rt, obj_val.obj, name) {
+        .Some(v) => v,
+        .None => js_undef(),
+    }
+}
+
+priv fn js_location_get(rt: JsRuntime, name: str) -> JsValue {
+    let url: str = rt.base_url.clone()
+    let sep: u64 = match std.text.find_sub_in(url, 0u64, url.len(), "://") {
+        .Some(v) => v,
+        .None => JS_NONE,
+    }
+    if sep == JS_NONE {
+        if name == "href" { return js_str(url) }
+        return js_str("")
+    }
+    let after: u64 = sep + 3u64
+    let path_start: u64 = std.text.find_byte_in(url, after, url.len(), 47u8)
+    let root: str = url[0u64..path_start].clone()
+    let path_all: str = if path_start < url.len() { url[path_start..url.len()].clone() } else { "/" }
+    let q: u64 = std.text.find_byte_in(path_all, 0u64, path_all.len(), 63u8)
+    let h: u64 = std.text.find_byte_in(path_all, 0u64, path_all.len(), 35u8)
+    let path_end: u64 = if q < h { q } else { h }
+    let pathname: str = path_all[0u64..path_end].clone()
+    let search: str = if q < path_all.len() && q <= path_end || (q < h) { path_all[q..path_end].clone() } else { "" }
+    let hash: str = if h < path_all.len() { path_all[h..path_all.len()].clone() } else { "" }
+    let authority: str = url[after..path_start].clone()
+    if name == "href" { return js_str(url) }
+    if name == "protocol" { return js_str("${url[0u64..sep]}:") }
+    if name == "host" || name == "hostname" { return js_str(authority) }
+    if name == "port" { return js_str("") }
+    if name == "origin" { return js_str("${url[0u64..sep]}://${authority}") }
+    if name == "pathname" { return js_str(pathname) }
+    if name == "search" {
+        if q < path_all.len() && (q < h) {
+            return js_str(path_all[q..(if h < path_all.len() { h } else { path_all.len() })].clone())
+        }
+        return js_str("")
+    }
+    if name == "hash" { return js_str(hash) }
+    js_str("")
+}
+
+pub fn js_get_index(mut rt: JsRuntime, doc: Document, obj_val: JsValue, key: JsValue) -> JsValue fails { JsError } {
+    if obj_val.kind == V_OBJ && obj_val.obj < rt.objs.len() && rt.objs[obj_val.obj].kind == OBJ_ARRAY {
+        if key.kind == V_NUM {
+            let iv: i64 = key.num.to_i64()
+            if iv >= 0i64 && iv.to_u64() < rt.objs[obj_val.obj].array.len() {
+                return rt.objs[obj_val.obj].array[iv.to_u64()].clone()
+            }
+            return js_undef()
+        }
+        let name: str = js_to_str(rt, key)
+        match js_parse_index(name) {
+            .Some(ix) => {
+                if ix < rt.objs[obj_val.obj].array.len() {
+                    return rt.objs[obj_val.obj].array[ix].clone()
+                }
+                return js_undef()
+            }
+            .None => {
+                if name == "length" { return js_num(rt.objs[obj_val.obj].array.len().to_f64()) }
+                return match js_obj_prop_get(rt, obj_val.obj, name) {
+                    .Some(v) => v,
+                    .None => js_undef(),
+                }
+            }
+        }
+    }
+    if obj_val.kind == V_STR && key.kind == V_NUM {
+        let ch: str = js_str_char_at(obj_val.text, key.num.to_i64())
+        return js_str(ch)
+    }
+    let name: str = js_to_str(rt, key)
+    js_get_prop(mut rt, doc, obj_val, name)?
+}
+
+// ---- Property writes ----
+
+pub fn js_set_prop(mut rt: JsRuntime, mut doc: Document, recv: JsValue, name: str, value: JsValue) -> JsValue fails { JsError } {
+    if recv.kind != V_OBJ || recv.obj >= rt.objs.len() { return js_undef() }
+    let kind: u8 = rt.objs[recv.obj].kind
+    if kind == OBJ_ELEMENT {
+        let node: u64 = rt.objs[recv.obj].node
+        if node >= doc.nodes.len() { return js_undef() }
+        if name == "id" || name == "className" || name == "href" || name == "src" || name == "alt"
+            || name == "title" || name == "type" || name == "name" || name == "placeholder"
+            || name == "target" || name == "rel" || name == "action" || name == "method"
+            || name == "value" || name == "width" || name == "height" {
+            let attr_name: str = if name == "className" { "class" } else { name }
+            dom_set_attr(mut doc, node, attr_name, js_to_str(rt, value))
+            return js_undef()
+        }
+        if name == "checked" || name == "disabled" || name == "selected" {
+            if js_is_truthy(value) {
+                dom_set_attr(mut doc, node, name, "")
+            } else {
+                dom_remove_attr(mut doc, node, name)
+            }
+            return js_undef()
+        }
+        if name == "textContent" || name == "innerText" {
+            dom_set_text_content(mut doc, node, js_to_str(rt, value))
+            return js_undef()
+        }
+        if name == "innerHTML" {
+            dom_set_inner_html(mut doc, node, js_to_str(rt, value))
+            return js_undef()
+        }
+        if name == "style" {
+            if value.kind == V_STR { dom_set_attr(mut doc, node, "style", value.text) }
+            return js_undef()
+        }
+        if name == "onclick" || name == "onchange" || name == "oninput" || name == "onsubmit"
+            || name == "onload" || name == "onmousedown" || name == "onmouseup" || name == "onkeydown" {
+            let ev: str = name[2u64..name.len()].clone()
+            js_remove_listener(mut rt, node, ev, true)
+            if value.kind == V_OBJ {
+                let k: u8 = rt.objs[value.obj].kind
+                if k == OBJ_FUNC || k == OBJ_NATIVE {
+                    rt.listeners.push(JsListener { node: node, event: ev, handler: value.clone(), inline_handler: true })
+                }
+            }
+            return js_undef()
+        }
+        js_obj_prop_set(mut rt, recv.obj, name, value)
+        return js_undef()
+    }
+    if kind == OBJ_STYLE {
+        let node: u64 = rt.objs[recv.obj].node
+        if node >= doc.nodes.len() { return js_undef() }
+        if name == "cssText" {
+            dom_set_attr(mut doc, node, "style", js_to_str(rt, value))
+            return js_undef()
+        }
+        let css_name: str = js_style_css_name(name)
+        js_style_set(mut doc, node, css_name, js_to_str(rt, value))
+        return js_undef()
+    }
+    if kind == OBJ_DOCUMENT {
+        if name == "title" { dom_set_title(mut doc, js_to_str(rt, value)) }
+        return js_undef()
+    }
+    if kind == OBJ_LOCATION {
+        if name == "href" { rt.pending_nav = js_to_str(rt, value) }
+        return js_undef()
+    }
+    if kind == OBJ_ARRAY {
+        if name == "length" {
+            let want: i64 = js_to_num(value).to_i64()
+            let want_u: u64 = if want > 0i64 { want.to_u64() } else { 0u64 }
+            if want_u > 100_000u64 { return js_undef() }
+            let cur: u64 = rt.objs[recv.obj].array.len()
+            if want_u < cur {
+                rt.objs[recv.obj].array.truncate(want_u)
+            } else {
+                let k: u64 = cur
+                while k < want_u {
+                    rt.objs[recv.obj].array.push(js_undef())
+                    k += 1u64
+                }
+            }
+            return js_undef()
+        }
+        match js_parse_index(name) {
+            .Some(ix) => {
+                if ix > 100_000u64 { return js_undef() }
+                let cur: u64 = rt.objs[recv.obj].array.len()
+                if ix >= cur {
+                    let k: u64 = cur
+                    while k <= ix {
+                        rt.objs[recv.obj].array.push(js_undef())
+                        k += 1u64
+                    }
+                }
+                rt.objs[recv.obj].array[ix] = value.clone()
+                return js_undef()
+            }
+            .None => {
+                js_obj_prop_set(mut rt, recv.obj, name, value)
+                return js_undef()
+            }
+        }
+    }
+    if kind == OBJ_WINDOW {
+        if name == "onload" || name == "onclick" {
+            let ev: str = name[2u64..name.len()].clone()
+            js_remove_listener(mut rt, 0u64, ev, true)
+            if value.kind == V_OBJ {
+                let k: u8 = rt.objs[value.obj].kind
+                if k == OBJ_FUNC || k == OBJ_NATIVE {
+                    rt.listeners.push(JsListener { node: 0u64, event: ev, handler: value.clone(), inline_handler: true })
+                }
+            }
+            return js_undef()
+        }
+        js_obj_prop_set(mut rt, recv.obj, name, value)
+        return js_undef()
+    }
+    js_obj_prop_set(mut rt, recv.obj, name, value)
+    js_undef()
+}
+
+pub fn js_set_index(mut rt: JsRuntime, mut doc: Document, recv: JsValue, key: JsValue, value: JsValue) -> JsValue fails { JsError } {
+    if recv.kind == V_OBJ && recv.obj < rt.objs.len() && rt.objs[recv.obj].kind == OBJ_ARRAY {
+        if key.kind == V_NUM {
+            let iv: i64 = key.num.to_i64()
+            if iv >= 0i64 && iv.to_u64() <= 100_000u64 {
+                let ix: u64 = iv.to_u64()
+                let cur: u64 = rt.objs[recv.obj].array.len()
+                if ix >= cur {
+                    let k: u64 = cur
+                    while k <= ix {
+                        rt.objs[recv.obj].array.push(js_undef())
+                        k += 1u64
+                    }
+                }
+                rt.objs[recv.obj].array[ix] = value.clone()
+            }
+            return js_undef()
+        }
+    }
+    let name: str = js_to_str(rt, key)
+    js_set_prop(mut rt, mut doc, recv, name, value)?
+}
+
+// ---- Method calls ----
+
+priv fn js_array_call(mut rt: JsRuntime, mut doc: Document, arr_id: u64, name: str, args: Vec<JsValue>) -> JsValue fails { JsError } {
+    if name == "push" {
+        for i in 0..args.len() { rt.objs[arr_id].array.push(args[i].clone()) }
+        return js_num(rt.objs[arr_id].array.len().to_f64())
+    }
+    if name == "pop" {
+        let n: u64 = rt.objs[arr_id].array.len()
+        if n == 0u64 { return js_undef() }
+        let v: JsValue = rt.objs[arr_id].array[n - 1u64].clone()
+        rt.objs[arr_id].array.truncate(n - 1u64)
+        return v
+    }
+    if name == "shift" {
+        let n: u64 = rt.objs[arr_id].array.len()
+        if n == 0u64 { return js_undef() }
+        let v: JsValue = rt.objs[arr_id].array[0u64].clone()
+        let _ = rt.objs[arr_id].array.remove(0u64) ?? JsValue {}
+        return v
+    }
+    if name == "unshift" {
+        let old: Vec<JsValue> = rt.objs[arr_id].array.clone()
+        let nv: Vec<JsValue> = Vec.new()
+        for i in 0..args.len() { nv.push(args[i].clone()) }
+        for i in 0..old.len() { nv.push(old[i].clone()) }
+        rt.objs[arr_id].array = nv
+        return js_num(rt.objs[arr_id].array.len().to_f64())
+    }
+    if name == "join" || name == "toString" {
+        let sep: str = if name == "join" { js_arg_str(rt, args, 0u64) } else { "," }
+        let out = std.text.Builder.new()
+        for i in 0..rt.objs[arr_id].array.len() {
+            if i > 0u64 { out.push_str(sep) }
+            let el: JsValue = rt.objs[arr_id].array[i].clone()
+            if !js_is_nullish(el) { out.push_str(js_to_str(rt, el)) }
+        }
+        return js_str(out.finish())
+    }
+    if name == "slice" {
+        let len: i64 = rt.objs[arr_id].array.len().to_i64()
+        let mut_s: i64 = js_arg_num(rt, args, 0u64, 0.0).to_i64()
+        let mut_e: i64 = js_arg_num(rt, args, 1u64, len.to_f64()).to_i64()
+        if mut_s < 0i64 { mut_s += len }
+        if mut_e < 0i64 { mut_e += len }
+        if mut_s < 0i64 { mut_s = 0i64 }
+        if mut_e > len { mut_e = len }
+        let out: Vec<JsValue> = Vec.new()
+        let k: i64 = mut_s
+        while k < mut_e {
+            out.push(rt.objs[arr_id].array[k.to_u64()].clone())
+            k += 1i64
+        }
+        return js_make_array(mut rt, out)
+    }
+    if name == "concat" {
+        let out: Vec<JsValue> = Vec.new()
+        for i in 0..rt.objs[arr_id].array.len() { out.push(rt.objs[arr_id].array[i].clone()) }
+        for i in 0..args.len() {
+            if args[i].kind == V_OBJ && args[i].obj < rt.objs.len() && rt.objs[args[i].obj].kind == OBJ_ARRAY {
+                let aid: u64 = args[i].obj
+                for j in 0..rt.objs[aid].array.len() { out.push(rt.objs[aid].array[j].clone()) }
+            } else {
+                out.push(args[i].clone())
+            }
+        }
+        return js_make_array(mut rt, out)
+    }
+    if name == "indexOf" || name == "includes" {
+        let want: JsValue = if args.len() > 0u64 { args[0].clone() } else { js_undef() }
+        for i in 0..rt.objs[arr_id].array.len() {
+            if js_same_value(rt.objs[arr_id].array[i], want) {
+                if name == "indexOf" { return js_num(i.to_f64()) }
+                return js_bool(true)
+            }
+        }
+        if name == "indexOf" { return js_num(-1.0) }
+        return js_bool(false)
+    }
+    if name == "forEach" || name == "map" || name == "filter" || name == "find" || name == "findIndex"
+        || name == "some" || name == "every" {
+        if args.len() == 0u64 { fail JsError { msg: "callback required" } }
+        let cb: JsValue = args[0].clone()
+        let out: Vec<JsValue> = Vec.new()
+        let len: u64 = rt.objs[arr_id].array.len()
+        let k: u64 = 0u64
+        while k < len {
+            let el: JsValue = rt.objs[arr_id].array[k].clone()
+            let cb_args: Vec<JsValue> = Vec.with_capacity(3u64)
+            cb_args.push(el.clone())
+            cb_args.push(js_num(k.to_f64()))
+            cb_args.push(js_obj(arr_id))
+            let r: JsValue = js_call_value(mut rt, mut doc, cb, cb_args, js_undef())?
+            if name == "map" { out.push(r) }
+            else if name == "filter" { if js_is_truthy(r) { out.push(el) } }
+            else if name == "find" { if js_is_truthy(r) { return el } }
+            else if name == "findIndex" { if js_is_truthy(r) { return js_num(k.to_f64()) } }
+            else if name == "some" { if js_is_truthy(r) { return js_bool(true) } }
+            else if name == "every" { if !js_is_truthy(r) { return js_bool(false) } }
+            k += 1u64
+        }
+        if name == "map" || name == "filter" { return js_make_array(mut rt, out) }
+        if name == "find" { return js_undef() }
+        if name == "findIndex" { return js_num(-1.0) }
+        if name == "some" { return js_bool(false) }
+        if name == "every" { return js_bool(true) }
+        return js_undef()
+    }
+    if name == "reduce" {
+        if args.len() == 0u64 { fail JsError { msg: "callback required" } }
+        let cb: JsValue = args[0].clone()
+        let len: u64 = rt.objs[arr_id].array.len()
+        if len == 0u64 && args.len() < 2u64 { fail JsError { msg: "reduce of empty array" } }
+        let acc_start: u64 = if args.len() >= 2u64 { 0u64 } else { 1u64 }
+        let acc_val: JsValue = if args.len() >= 2u64 { args[1].clone() } else { rt.objs[arr_id].array[0u64].clone() }
+        let acc: JsValue = acc_val
+        let k: u64 = acc_start
+        while k < len {
+            let cb_args: Vec<JsValue> = Vec.with_capacity(4u64)
+            cb_args.push(acc.clone())
+            cb_args.push(rt.objs[arr_id].array[k].clone())
+            cb_args.push(js_num(k.to_f64()))
+            cb_args.push(js_obj(arr_id))
+            acc = js_call_value(mut rt, mut doc, cb, cb_args, js_undef())?
+            k += 1u64
+        }
+        return acc
+    }
+    if name == "reverse" {
+        let n: u64 = rt.objs[arr_id].array.len()
+        let i: u64 = 0u64
+        while i < n / 2u64 {
+            let j: u64 = n - 1u64 - i
+            let tmp: JsValue = rt.objs[arr_id].array[i].clone()
+            rt.objs[arr_id].array[i] = rt.objs[arr_id].array[j].clone()
+            rt.objs[arr_id].array[j] = tmp
+            i += 1u64
+        }
+        return js_obj(arr_id)
+    }
+    if name == "sort" {
+        let n: u64 = rt.objs[arr_id].array.len()
+        let has_cmp: bool = args.len() > 0u64 && args[0].kind == V_OBJ
+        let i: u64 = 1u64
+        while i < n {
+            let key: JsValue = rt.objs[arr_id].array[i].clone()
+            let j: u64 = i
+            while j > 0u64 {
+                let prev: JsValue = rt.objs[arr_id].array[j - 1u64].clone()
+                let less: bool = try {
+                    if has_cmp {
+                        let cb: JsValue = args[0].clone()
+                        let cb_args: Vec<JsValue> = Vec.with_capacity(2u64)
+                        cb_args.push(key.clone())
+                        cb_args.push(prev.clone())
+                        let r: f64 = js_to_num(js_call_value(mut rt, mut doc, cb, cb_args, js_undef())?)
+                        r < 0.0
+                    } else {
+                        js_str_cmp(js_to_str(rt, key), js_to_str(rt, prev)) < 0i64
+                    }
+                } catch {
+                    e => { js_console_push(mut rt, "Uncaught ${e}"); false }
+                }
+                if less {
+                    rt.objs[arr_id].array[j - 1u64] = key.clone()
+                    rt.objs[arr_id].array[j] = prev
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+            i += 1u64
+        }
+        return js_obj(arr_id)
+    }
+    if name == "splice" {
+        let len: u64 = rt.objs[arr_id].array.len()
+        let start_i: i64 = js_arg_num(rt, args, 0u64, 0.0).to_i64()
+        let mut_s: i64 = if start_i < 0i64 { start_i + len.to_i64() } else { start_i }
+        if mut_s < 0i64 { mut_s = 0i64 }
+        if mut_s > len.to_i64() { mut_s = len.to_i64() }
+        let delete_i: i64 = if args.len() >= 2u64 { js_arg_num(rt, args, 1u64, 0.0).to_i64() } else { len.to_i64() - mut_s }
+        let del_n: u64 = if delete_i < 0i64 { 0u64 } else if delete_i.to_u64() > len - mut_s.to_u64() { len - mut_s.to_u64() } else { delete_i.to_u64() }
+        let removed: Vec<JsValue> = Vec.new()
+        let sidx: u64 = mut_s.to_u64()
+        for i in 0..del_n { removed.push(rt.objs[arr_id].array[sidx + i].clone()) }
+        let nv: Vec<JsValue> = Vec.new()
+        for i in 0..sidx { nv.push(rt.objs[arr_id].array[i].clone()) }
+        for i in 2..args.len() { nv.push(args[i].clone()) }
+        for i in sidx + del_n..rt.objs[arr_id].array.len() { nv.push(rt.objs[arr_id].array[i].clone()) }
+        rt.objs[arr_id].array = nv
+        return js_make_array(mut rt, removed)
+    }
+    fail JsError { msg: "unknown array method '${name}'" }
+}
+
+priv fn js_string_call(mut rt: JsRuntime, s: str, name: str, args: Vec<JsValue>) -> JsValue fails { JsError } {
+    if name == "charAt" { return js_str(js_str_char_at(s, js_arg_num(rt, args, 0u64, 0.0).to_i64())) }
+    if name == "charCodeAt" { return js_num(js_str_char_code_at(s, js_arg_num(rt, args, 0u64, 0.0).to_i64())) }
+    if name == "indexOf" {
+        let sub: str = js_arg_str(rt, args, 0u64)
+        let from: u64 = if args.len() >= 2u64 {
+            let f: i64 = js_arg_num(rt, args, 1u64, 0.0).to_i64()
+            if f < 0i64 { 0u64 } else { f.to_u64() }
+        } else { 0u64 }
+        return js_num(js_str_find(s, sub, from).to_f64())
+    }
+    if name == "includes" {
+        return js_bool(js_str_find(s, js_arg_str(rt, args, 0u64), 0u64) >= 0i64)
+    }
+    if name == "startsWith" {
+        let sub: str = js_arg_str(rt, args, 0u64)
+        return js_bool(s.starts_with(sub))
+    }
+    if name == "endsWith" {
+        let sub: str = js_arg_str(rt, args, 0u64)
+        return js_bool(s.ends_with(sub))
+    }
+    if name == "slice" || name == "substring" || name == "substr" {
+        let len_i: i64 = std.text.char_count(s).to_i64()
+        let mut_a: i64 = js_arg_num(rt, args, 0u64, 0.0).to_i64()
+        let mut_b: i64 = if args.len() >= 2u64 { js_arg_num(rt, args, 1u64, len_i.to_f64()).to_i64() } else { len_i }
+        if name == "substr" {
+            if mut_a < 0i64 { mut_a += len_i }
+            if mut_a < 0i64 { mut_a = 0i64 }
+            let count: i64 = if mut_b < 0i64 { 0i64 } else { mut_b }
+            mut_b = mut_a + count
+            if mut_b > len_i { mut_b = len_i }
+            mut_a = if mut_a > len_i { len_i } else { mut_a }
+            return js_str(js_str_slice_chars(s, mut_a, mut_b))
+        }
+        if name == "substring" {
+            if mut_a < 0i64 { mut_a = 0i64 }
+            if mut_b < 0i64 { mut_b = 0i64 }
+            if mut_a > mut_b {
+                let tmp: i64 = mut_a
+                mut_a = mut_b
+                mut_b = tmp
+            }
+            if mut_a > len_i { mut_a = len_i }
+            if mut_b > len_i { mut_b = len_i }
+            return js_str(js_str_slice_chars(s, mut_a, mut_b))
+        }
+        return js_str(js_str_slice_chars(s, mut_a, mut_b))
+    }
+    if name == "toUpperCase" { return js_str(js_upper_str(s)) }
+    if name == "toLowerCase" { return js_str(js_lower_str(s)) }
+    if name == "trim" { return js_str(s.trim().clone()) }
+    if name == "trimStart" { return js_str(std.text.trim_start(s).clone()) }
+    if name == "trimEnd" { return js_str(std.text.trim_end(s).clone()) }
+    if name == "concat" {
+        let out = std.text.Builder.with_capacity(s.len())
+        out.push_str(s)
+        for i in 0..args.len() { out.push_str(js_to_str(rt, args[i])) }
+        return js_str(out.finish())
+    }
+    if name == "repeat" {
+        let n_i: i64 = js_arg_num(rt, args, 0u64, 0.0).to_i64()
+        let n: u64 = if n_i < 0i64 { 0u64 } else if n_i > 1000i64 { 1000u64 } else { n_i.to_u64() }
+        return js_str(js_repeat_str(s, n))
+    }
+    if name == "replace" {
+        return js_str(js_str_replace(s, js_arg_str(rt, args, 0u64), js_arg_str(rt, args, 1u64), false))
+    }
+    if name == "replaceAll" {
+        return js_str(js_str_replace(s, js_arg_str(rt, args, 0u64), js_arg_str(rt, args, 1u64), true))
+    }
+    if name == "split" {
+        if args.len() == 0u64 {
+            let out: Vec<JsValue> = Vec.with_capacity(1u64)
+            out.push(js_str(s))
+            return js_make_array_vals(mut rt, out)
+        }
+        let sep: str = js_to_str(rt, args[0])
+        let out: Vec<JsValue> = Vec.new()
+        if sep.len() == 0u64 {
+            for ch in s.chars() {
+                let b = std.text.Builder.new()
+                let _ = b.push_scalar(ch)
+                out.push(js_str(b.finish()))
+            }
+            return js_make_array_vals(mut rt, out)
+        }
+        let parts: Vec<str> = s.split(sep)
+        for i in 0..parts.len() { out.push(js_str(parts[i])) }
+        return js_make_array_vals(mut rt, out)
+    }
+    if name == "toString" { return js_str(s) }
+    if name == "at" {
+        let idx: i64 = js_arg_num(rt, args, 0u64, 0.0).to_i64()
+        let count: i64 = std.text.char_count(s).to_i64()
+        let real: i64 = if idx < 0i64 { count + idx } else { idx }
+        return js_str(js_str_char_at(s, real))
+    }
+    fail JsError { msg: "unknown string method '${name}'" }
+}
+
+priv fn js_make_array_vals(mut rt: JsRuntime, items: Vec<JsValue>) -> JsValue {
+    let id: u64 = js_new_obj(mut rt, OBJ_ARRAY)
+    for i in 0..items.len() { rt.objs[id].array.push(items[i].clone()) }
+    js_obj(id)
+}
+
+priv fn js_numbers_call(rt: JsRuntime, n: f64, name: str, args: Vec<JsValue>) -> JsValue fails { JsError } {
+    if name == "toString" {
+        if args.len() > 0u64 {
+            let radix: i64 = js_to_num(args[0]).to_i64()
+            if radix >= 2i64 && radix <= 36i64 {
+                let iv: i64 = n.to_i64()
+                if iv == 0i64 { return js_str("0") }
+                let neg: bool = iv < 0i64
+                let mut_v: u64 = if neg { 0u64 - iv.to_u64() } else { iv.to_u64() }
+                let digits: str = "0123456789abcdefghijklmnopqrstuvwxyz"
+                let buf: Vec<u8> = Vec.new()
+                while mut_v > 0u64 {
+                    buf.push((mut_v % radix.to_u64()).to_u8())
+                    mut_v = mut_v / radix.to_u64()
+                }
+                let out = std.text.Builder.new()
+                if neg { out.push_byte(45u8) }
+                let i: u64 = buf.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    out.push_byte(digits.byte(buf[i].to_u64()))
+                }
+                return js_str(out.finish())
+            }
+        }
+        return js_str(js_num_to_str(n))
+    }
+    if name == "toFixed" {
+        let digits: i64 = js_arg_num(rt, args, 0u64, 0.0).to_i64()
+        if digits < 0i64 { return js_str(js_num_to_str(n)) }
+        let d: u64 = if digits > 10i64 { 10u64 } else { digits.to_u64() }
+        let factor: f64 = 10.0
+        let i: u64 = 0u64
+        let f: f64 = 1.0
+        while i < d {
+            f *= factor
+            i += 1u64
+        }
+        let scaled: f64 = std.f64.round(n * f)
+        let whole: f64 = std.f64.trunc(scaled / f)
+        let frac: f64 = scaled - whole * f
+        let out = std.text.Builder.new()
+        out.push_str(js_num_to_str(whole))
+        if d > 0u64 {
+            out.push_byte(46u8)
+            let frac_i: i64 = frac.to_i64()
+            let sfrac: str = js_num_to_str(frac_i.to_f64())
+            let zeros: u64 = if sfrac.len() < d { d - sfrac.len() } else { 0u64 }
+            for j in 0..zeros { out.push_byte(48u8) }
+            out.push_str(sfrac)
+        }
+        return js_str(out.finish())
+    }
+    if name == "toPrecision" { return js_str(js_num_to_str(n)) }
+    fail JsError { msg: "unknown number method '${name}'" }
+}
+
+priv fn js_add_listener(mut rt: JsRuntime, node: u64, event: str, handler: JsValue, inline_handler: bool) {
+    rt.listeners.push(JsListener { node: node, event: event.clone(), handler: handler.clone(), inline_handler: inline_handler })
+}
+
+priv fn js_remove_listener(mut rt: JsRuntime, node: u64, event: str, inline_only: bool) {
+    let i: u64 = 0u64
+    while i < rt.listeners.len() {
+        let match_node: bool = rt.listeners[i].node == node
+        let match_ev: bool = rt.listeners[i].event == event
+        let match_kind: bool = !inline_only || rt.listeners[i].inline_handler
+        if match_node && match_ev && match_kind {
+            let _ = rt.listeners.remove(i) ?? JsListener { node: 0u64, event: "", handler: js_undef() }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn js_remove_listener_handler(mut rt: JsRuntime, node: u64, event: str, handler: JsValue) {
+    let i: u64 = 0u64
+    while i < rt.listeners.len() {
+        if rt.listeners[i].node == node && rt.listeners[i].event == event && js_same_value(rt.listeners[i].handler, handler) {
+            let _ = rt.listeners.remove(i) ?? JsListener { node: 0u64, event: "", handler: js_undef() }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn js_dom_call(mut rt: JsRuntime, mut doc: Document, node: u64, name: str, args: Vec<JsValue>) -> JsValue fails { JsError } {
+    if name == "getAttribute" {
+        let an: str = js_arg_str(rt, args, 0u64)
+        return match dom_get_attr(doc, node, an) {
+            .Some(v) => js_str(v),
+            .None => js_null(),
+        }
+    }
+    if name == "setAttribute" {
+        dom_set_attr(mut doc, node, js_arg_str(rt, args, 0u64), js_arg_str(rt, args, 1u64))
+        return js_undef()
+    }
+    if name == "removeAttribute" {
+        dom_remove_attr(mut doc, node, js_arg_str(rt, args, 0u64))
+        return js_undef()
+    }
+    if name == "hasAttribute" {
+        return js_bool(dom_has_attr(doc, node, js_arg_str(rt, args, 0u64)))
+    }
+    if name == "addEventListener" {
+        if args.len() >= 2u64 && args[1].kind == V_OBJ {
+            js_add_listener(mut rt, node, js_arg_str(rt, args, 0u64), args[1].clone(), false)
+        }
+        return js_undef()
+    }
+    if name == "removeEventListener" {
+        if args.len() >= 2u64 {
+            js_remove_listener_handler(mut rt, node, js_arg_str(rt, args, 0u64), args[1].clone())
+        }
+        return js_undef()
+    }
+    if name == "appendChild" {
+        if args.len() == 0u64 { return js_undef() }
+        if args[0].kind != V_OBJ || args[0].obj >= rt.objs.len() { return args[0].clone() }
+        let cid: u64 = args[0].obj
+        if rt.objs[cid].kind != OBJ_ELEMENT { return args[0].clone() }
+        let child: u64 = rt.objs[cid].node
+        dom_append_child(mut doc, node, child)
+        return args[0].clone()
+    }
+    if name == "removeChild" {
+        if args.len() == 0u64 { return js_undef() }
+        if args[0].kind == V_OBJ && args[0].obj < rt.objs.len() && rt.objs[args[0].obj].kind == OBJ_ELEMENT {
+            dom_detach(mut doc, rt.objs[args[0].obj].node)
+        }
+        return args[0].clone()
+    }
+    if name == "insertBefore" {
+        if args.len() == 0u64 { return js_undef() }
+        if args[0].kind != V_OBJ || args[0].obj >= rt.objs.len() { return args[0].clone() }
+        let cid: u64 = args[0].obj
+        let child: u64 = rt.objs[cid].node
+        let before: u64 = NO_NODE
+        if args.len() >= 2u64 && args[1].kind == V_OBJ && args[1].obj < rt.objs.len() {
+            before = rt.objs[args[1].obj].node
+        }
+        dom_insert_before(mut doc, node, child, before)
+        return args[0].clone()
+    }
+    if name == "remove" {
+        dom_detach(mut doc, node)
+        return js_undef()
+    }
+    if name == "querySelector" {
+        let sel: str = js_arg_str(rt, args, 0u64)
+        let hit: u64 = query_selector(doc, node, sel)
+        return js_wrap_or_null(mut rt, doc, hit)
+    }
+    if name == "querySelectorAll" {
+        let sel: str = js_arg_str(rt, args, 0u64)
+        let els: Vec<u64> = query_selector_all(doc, node, sel)
+        return js_wrap_array(mut rt, doc, els)
+    }
+    if name == "getElementsByTagName" {
+        let want: str = js_arg_str(rt, args, 0u64)
+        let els: Vec<u64> = dom_elements_under(doc, node)
+        let out: Vec<u64> = Vec.new()
+        for i in 0..els.len() {
+            let id: u64 = els[i]
+            if id == node || id == 0u64 || doc.nodes[id].tag == "#text" { continue }
+            if want == "*" || ci_eq(doc.nodes[id].tag, want) { out.push(id) }
+        }
+        return js_wrap_array(mut rt, doc, out)
+    }
+    if name == "getElementsByClassName" {
+        let want: str = js_arg_str(rt, args, 0u64)
+        let els: Vec<u64> = dom_elements_under(doc, node)
+        let out: Vec<u64> = Vec.new()
+        for i in 0..els.len() {
+            let id: u64 = els[i]
+            if id == node || id == 0u64 || doc.nodes[id].tag == "#text" { continue }
+            if dom_has_class(doc, id, want) { out.push(id) }
+        }
+        return js_wrap_array(mut rt, doc, out)
+    }
+    if name == "matches" {
+        let sel: str = js_arg_str(rt, args, 0u64)
+        let sels: Vec<CssSelector> = parse_selector_list(sel)
+        for i in 0..sels.len() {
+            if matches_selector(doc, node, sels[i]) { return js_bool(true) }
+        }
+        return js_bool(false)
+    }
+    if name == "closest" {
+        let sel: str = js_arg_str(rt, args, 0u64)
+        let sels: Vec<CssSelector> = parse_selector_list(sel)
+        let cur: u64 = node
+        let steps: u64 = 0u64
+        while cur != NO_NODE && cur != 0u64 && steps < 64u64 {
+            for i in 0..sels.len() {
+                if matches_selector(doc, cur, sels[i]) { return js_dom_wrap(mut rt, doc, cur) }
+            }
+            cur = doc.nodes[cur].parent
+            steps += 1u64
+        }
+        return js_null()
+    }
+    if name == "contains" {
+        if args.len() == 0u64 || args[0].kind != V_OBJ || args[0].obj >= rt.objs.len() { return js_bool(false) }
+        let other: u64 = rt.objs[args[0].obj].node
+        let cur: u64 = other
+        let steps: u64 = 0u64
+        while cur != NO_NODE && cur != 0u64 && steps < 128u64 {
+            if cur == node { return js_bool(true) }
+            cur = doc.nodes[cur].parent
+            steps += 1u64
+        }
+        return js_bool(false)
+    }
+    if name == "click" {
+        let _ = js_dispatch_event(mut rt, mut doc, node, "click")
+        return js_undef()
+    }
+    if name == "focus" || name == "blur" || name == "scrollIntoView" || name == "select" {
+        return js_undef()
+    }
+    if name == "getBoundingClientRect" {
+        let id: u64 = js_new_obj(mut rt, OBJ_PLAIN)
+        js_obj_prop_set(mut rt, id, "width", js_num(0.0))
+        js_obj_prop_set(mut rt, id, "height", js_num(0.0))
+        js_obj_prop_set(mut rt, id, "top", js_num(0.0))
+        js_obj_prop_set(mut rt, id, "left", js_num(0.0))
+        return js_obj(id)
+    }
+    fail JsError { msg: "unknown element method '${name}'" }
+}
+
+priv fn js_document_call(mut rt: JsRuntime, mut doc: Document, name: str, args: Vec<JsValue>) -> JsValue fails { JsError } {
+    if name == "getElementById" {
+        let idv: str = js_arg_str(rt, args, 0u64)
+        let hit: u64 = dom_find_by_id(doc, 0u64, idv)
+        return js_wrap_or_null(mut rt, doc, hit)
+    }
+    if name == "querySelector" {
+        let sel: str = js_arg_str(rt, args, 0u64)
+        let hit: u64 = query_selector(doc, 0u64, sel)
+        return js_wrap_or_null(mut rt, doc, hit)
+    }
+    if name == "querySelectorAll" {
+        let sel: str = js_arg_str(rt, args, 0u64)
+        let els: Vec<u64> = query_selector_all(doc, 0u64, sel)
+        return js_wrap_array(mut rt, doc, els)
+    }
+    if name == "getElementsByTagName" {
+        let want: str = js_arg_str(rt, args, 0u64)
+        let els: Vec<u64> = dom_elements_under(doc, 0u64)
+        let out: Vec<u64> = Vec.new()
+        for i in 0..els.len() {
+            let id: u64 = els[i]
+            if id == 0u64 || doc.nodes[id].tag == "#text" { continue }
+            if want == "*" || ci_eq(doc.nodes[id].tag, want) { out.push(id) }
+        }
+        return js_wrap_array(mut rt, doc, out)
+    }
+    if name == "getElementsByClassName" {
+        let want: str = js_arg_str(rt, args, 0u64)
+        let els: Vec<u64> = dom_elements_under(doc, 0u64)
+        let out: Vec<u64> = Vec.new()
+        for i in 0..els.len() {
+            let id: u64 = els[i]
+            if id == 0u64 || doc.nodes[id].tag == "#text" { continue }
+            if dom_has_class(doc, id, want) { out.push(id) }
+        }
+        return js_wrap_array(mut rt, doc, out)
+    }
+    if name == "createElement" {
+        let tag: str = slice_lower(js_arg_str(rt, args, 0u64), 0u64, js_arg_str(rt, args, 0u64).len())
+        let el: u64 = dom_new_element(mut doc, tag, Vec.new())
+        return js_dom_wrap(mut rt, doc, el)
+    }
+    if name == "createTextNode" {
+        let tx: str = js_arg_str(rt, args, 0u64)
+        let tn: u64 = dom_new_text(mut doc, tx)
+        return js_dom_wrap(mut rt, doc, tn)
+    }
+    if name == "addEventListener" {
+        if args.len() >= 2u64 && args[1].kind == V_OBJ {
+            js_add_listener(mut rt, 0u64, js_arg_str(rt, args, 0u64), args[1].clone(), false)
+        }
+        return js_undef()
+    }
+    if name == "removeEventListener" {
+        if args.len() >= 2u64 {
+            js_remove_listener_handler(mut rt, 0u64, js_arg_str(rt, args, 0u64), args[1].clone())
+        }
+        return js_undef()
+    }
+    if name == "write" || name == "writeln" {
+        let out = std.text.Builder.new()
+        for i in 0..args.len() { out.push_str(js_to_str(rt, args[i])) }
+        let body: u64 = doc.body_id
+        let text: str = out.finish()
+        if body < doc.nodes.len() {
+            if args.len() > 0u64 && args[0].kind == V_STR && args[0].text.contains("<") {
+                // Insert as HTML at the end of body.
+                let markup: str = text.clone()
+                let holder: u64 = dom_new_element(mut doc, "div", Vec.new())
+                parse_html_fragment(mut doc, holder, markup)
+                let kids: Vec<u64> = doc.nodes[holder].children.clone()
+                for i in 0..kids.len() {
+                    dom_append_child(mut doc, body, kids[i])
+                }
+            } else {
+                let tn: u64 = dom_new_text(mut doc, text)
+                dom_append_child(mut doc, body, tn)
+            }
+        }
+        return js_undef()
+    }
+    fail JsError { msg: "unknown document method '${name}'" }
+}
+
+priv fn js_classlist_call(mut rt: JsRuntime, mut doc: Document, node: u64, name: str, args: Vec<JsValue>) -> JsValue fails { JsError } {
+    if name == "add" {
+        for i in 0..args.len() {
+            let cls: str = js_to_str(rt, args[i])
+            if cls.len() > 0u64 { dom_add_class(mut doc, node, cls) }
+        }
+        return js_undef()
+    }
+    if name == "remove" {
+        for i in 0..args.len() {
+            dom_remove_class(mut doc, node, js_to_str(rt, args[i]))
+        }
+        return js_undef()
+    }
+    if name == "contains" {
+        return js_bool(dom_has_class(doc, node, js_arg_str(rt, args, 0u64)))
+    }
+    if name == "toggle" {
+        let cls: str = js_arg_str(rt, args, 0u64)
+        let has: bool = dom_has_class(doc, node, cls)
+        let want: bool = if args.len() >= 2u64 { js_is_truthy(args[1]) } else { !has }
+        if want { dom_add_class(mut doc, node, cls) } else { dom_remove_class(mut doc, node, cls) }
+        return js_bool(want)
+    }
+    if name == "replace" {
+        let a: str = js_arg_str(rt, args, 0u64)
+        let b: str = js_arg_str(rt, args, 1u64)
+        if dom_has_class(doc, node, a) {
+            dom_remove_class(mut doc, node, a)
+            dom_add_class(mut doc, node, b)
+            return js_bool(true)
+        }
+        return js_bool(false)
+    }
+    if name == "item" {
+        let want: u64 = js_arg_num(rt, args, 0u64, 0.0).to_i64().to_u64()
+        let cls: str = dom_attr_str(doc, node, "class")
+        let parts: Vec<str> = cls.split(" ")
+        let idx: u64 = 0u64
+        for i in 0..parts.len() {
+            if parts[i].len() == 0u64 { continue }
+            if idx == want { return js_str(parts[i]) }
+            idx += 1u64
+        }
+        return js_null()
+    }
+    fail JsError { msg: "unknown classList method '${name}'" }
+}
+
+priv fn js_style_call(mut rt: JsRuntime, mut doc: Document, node: u64, name: str, args: Vec<JsValue>) -> JsValue fails { JsError } {
+    if name == "setProperty" {
+        let css_name: str = js_style_css_name(js_arg_str(rt, args, 0u64))
+        js_style_set(mut doc, node, css_name, js_arg_str(rt, args, 1u64))
+        return js_undef()
+    }
+    if name == "removeProperty" {
+        let css_name: str = js_style_css_name(js_arg_str(rt, args, 0u64))
+        js_style_set(mut doc, node, css_name, "")
+        return js_undef()
+    }
+    if name == "getPropertyValue" {
+        let css_name: str = js_style_css_name(js_arg_str(rt, args, 0u64))
+        return js_str(js_style_get(doc, node, css_name))
+    }
+    fail JsError { msg: "unknown style method '${name}'" }
+}
+
+priv fn js_console_call(mut rt: JsRuntime, name: str, args: Vec<JsValue>) -> JsValue {
+    let out = std.text.Builder.new()
+    if name == "warn" || name == "error" { out.push_str("[${name}] ") }
+    for i in 0..args.len() {
+        if i > 0u64 { out.push_byte(32u8) }
+        out.push_str(js_to_str(rt, args[i]))
+    }
+    js_console_push(mut rt, out.finish())
+    js_undef()
+}
+
+priv fn js_math_call(mut rt: JsRuntime, name: str, args: Vec<JsValue>) -> JsValue fails { JsError } {
+    if name == "random" {
+        let x: u64 = rt.rng
+        x ^= x << 13u64
+        x ^= x >> 7u64
+        x ^= x << 17u64
+        rt.rng = x
+        return js_num((x % 1_000_000u64).to_f64() / 1_000_000.0)
+    }
+    let a: f64 = js_arg_num(rt, args, 0u64, std.f64.NAN)
+    let b: f64 = js_arg_num(rt, args, 1u64, std.f64.NAN)
+    if name == "floor" { return js_num(std.f64.floor(a)) }
+    if name == "ceil" { return js_num(std.f64.ceil(a)) }
+    if name == "round" { return js_num(std.f64.floor(a + 0.5)) }
+    if name == "trunc" { return js_num(std.f64.trunc(a)) }
+    if name == "abs" { return js_num(std.f64.abs(a)) }
+    if name == "sqrt" { return js_num(std.f64.sqrt(a)) }
+    if name == "pow" { return js_num(std.f64.pow(a, b)) }
+    if name == "min" {
+        let m: f64 = if args.len() == 0u64 { std.f64.INFINITY } else { a }
+        for i in 1..args.len() {
+            let v: f64 = js_to_num(args[i])
+            if v < m || m != m { m = v }
+        }
+        return js_num(m)
+    }
+    if name == "max" {
+        let m: f64 = if args.len() == 0u64 { std.f64.NEG_INFINITY } else { a }
+        for i in 1..args.len() {
+            let v: f64 = js_to_num(args[i])
+            if v > m || m != m { m = v }
+        }
+        return js_num(m)
+    }
+    if name == "sin" { return js_num(std.f64.sin(a)) }
+    if name == "cos" { return js_num(std.f64.cos(a)) }
+    if name == "tan" { return js_num(std.f64.tan(a)) }
+    if name == "log" { return js_num(std.f64.ln(a)) }
+    if name == "exp" { return js_num(std.f64.exp(a)) }
+    if name == "atan" { return js_num(std.f64.atan(a)) }
+    if name == "asin" { return js_num(std.f64.asin(a)) }
+    if name == "acos" { return js_num(std.f64.acos(a)) }
+    if name == "atan2" { return js_num(std.f64.atan2(a, b)) }
+    if name == "log10" { return js_num(std.f64.log10(a)) }
+    if name == "log2" { return js_num(std.f64.log2(a)) }
+    if name == "sign" {
+        if a > 0.0 { return js_num(1.0) }
+        if a < 0.0 { return js_num(-1.0) }
+        return js_num(a)
+    }
+    js_undef()
+}
+
+priv fn js_json_stringify(rt: JsRuntime, v: JsValue, depth: u64) -> str {
+    if depth > 32u64 { return "null" }
+    if v.kind == V_UNDEF { return "" }
+    if v.kind == V_NULL { return "null" }
+    if v.kind == V_BOOL { return if v.num != 0.0 { "true" } else { "false" } }
+    if v.kind == V_NUM {
+        if v.num != v.num || v.num == std.f64.INFINITY || v.num == std.f64.NEG_INFINITY { return "null" }
+        return js_num_to_str(v.num)
+    }
+    if v.kind == V_STR {
+        let out = std.text.Builder.with_capacity(v.text.len() + 2u64)
+        out.push_byte(34u8)
+        let s: str = v.text
+        let n: u64 = s.len()
+        let i: u64 = 0u64
+        while i < n {
+            let b: u8 = s.byte(i)
+            if b == 34u8 { out.push_str("\\\"") }
+            else if b == 92u8 { out.push_str("\\\\") }
+            else if b == 10u8 { out.push_str("\\n") }
+            else if b == 13u8 { out.push_str("\\r") }
+            else if b == 9u8 { out.push_str("\\t") }
+            else if b < 32u8 {
+                out.push_str("\\u00")
+                let hex: str = "0123456789abcdef"
+                out.push_byte(hex.byte((b >> 4u8).to_u64()))
+                out.push_byte(hex.byte((b & 15u8).to_u64()))
+            } else if b >= 128u8 {
+                let sl: u64 = std.text.scalar_len(b)
+                let e: u64 = if i + sl <= n { i + sl } else { n }
+                out.push_str(s[i..e])
+                i = e
+                continue
+            } else {
+                out.push_byte(b)
+            }
+            i += 1u64
+        }
+        out.push_byte(34u8)
+        return out.finish()
+    }
+    if v.kind != V_OBJ || v.obj >= rt.objs.len() { return "null" }
+    let kind: u8 = rt.objs[v.obj].kind
+    if kind == OBJ_ARRAY {
+        let out = std.text.Builder.new()
+        out.push_byte(91u8)
+        for i in 0..rt.objs[v.obj].array.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let el: JsValue = rt.objs[v.obj].array[i].clone()
+            let part: str = js_json_stringify(rt, el, depth + 1u64)
+            if part.len() == 0u64 { out.push_str("null") } else { out.push_str(part) }
+        }
+        out.push_byte(93u8)
+        return out.finish()
+    }
+    if kind == OBJ_FUNC || kind == OBJ_NATIVE { return "" }
+    let out = std.text.Builder.new()
+    out.push_byte(123u8)
+    let first: bool = true
+    for i in 0..rt.objs[v.obj].props.len() {
+        let pv: JsValue = rt.objs[v.obj].props[i].value.clone()
+        let part: str = js_json_stringify(rt, pv, depth + 1u64)
+        if part.len() == 0u64 { continue }
+        if !first { out.push_byte(44u8) }
+        first = false
+        let key_v: JsValue = js_str(rt.objs[v.obj].props[i].name)
+        out.push_str(js_json_stringify(rt, key_v, depth + 1u64))
+        out.push_byte(58u8)
+        out.push_str(part)
+    }
+    out.push_byte(125u8)
+    out.finish()
+}
+
+pub fn js_call_method(mut rt: JsRuntime, mut doc: Document, recv: JsValue, name: str, args: Vec<JsValue>) -> JsValue fails { JsError } {
+    if recv.kind == V_STR {
+        return js_string_call(mut rt, recv.text, name, args)?
+    }
+    if recv.kind == V_NUM {
+        return js_numbers_call(rt, recv.num, name, args)?
+    }
+    if recv.kind == V_BOOL {
+        if name == "toString" { return js_str(if recv.num != 0.0 { "true" } else { "false" }) }
+        return js_undef()
+    }
+    if recv.kind != V_OBJ || recv.obj >= rt.objs.len() {
+        fail JsError { msg: "cannot call method '${name}' of undefined" }
+    }
+    let kind: u8 = rt.objs[recv.obj].kind
+    if kind == OBJ_ARRAY { return js_array_call(mut rt, mut doc, recv.obj, name, args)? }
+    if kind == OBJ_ELEMENT {
+        let node: u64 = rt.objs[recv.obj].node
+        return js_dom_call(mut rt, mut doc, node, name, args)?
+    }
+    if kind == OBJ_DOCUMENT { return js_document_call(mut rt, mut doc, name, args)? }
+    if kind == OBJ_CLASSLIST {
+        let node: u64 = rt.objs[recv.obj].node
+        return js_classlist_call(mut rt, mut doc, node, name, args)?
+    }
+    if kind == OBJ_STYLE {
+        let node: u64 = rt.objs[recv.obj].node
+        return js_style_call(mut rt, mut doc, node, name, args)?
+    }
+    if kind == OBJ_CONSOLE { return js_console_call(mut rt, name, args) }
+    if kind == OBJ_MATH { return js_math_call(mut rt, name, args)? }
+    if kind == OBJ_JSON {
+        if name == "stringify" {
+            if args.len() == 0u64 { return js_undef() }
+            return js_str(js_json_stringify(rt, args[0], 0u64))
+        }
+        fail JsError { msg: "unknown JSON method '${name}'" }
+    }
+    if kind == OBJ_EVENT {
+        if name == "preventDefault" || name == "stopPropagation" {
+            if name == "preventDefault" {
+                let ix: u64 = rt.objs[recv.obj].event_ix
+                if ix < rt.events.len() { rt.events[ix] = true }
+            }
+            return js_undef()
+        }
+        return js_undef()
+    }
+    if kind == OBJ_WINDOW {
+        if name == "setTimeout" || name == "setInterval" || name == "clearTimeout" || name == "clearInterval"
+            || name == "requestAnimationFrame" || name == "alert" {
+            let nid: u32 = if name == "setTimeout" { NAT_SET_TIMEOUT }
+                else if name == "setInterval" { NAT_SET_INTERVAL }
+                else if name == "clearTimeout" { NAT_CLEAR_TIMEOUT }
+                else if name == "clearInterval" { NAT_CLEAR_INTERVAL }
+                else if name == "requestAnimationFrame" { NAT_REQUEST_ANIM }
+                else { NAT_ALERT }
+            return js_call_native(mut rt, mut doc, nid, args, recv.clone())?
+        }
+        if name == "addEventListener" {
+            if args.len() >= 2u64 && args[1].kind == V_OBJ {
+                js_add_listener(mut rt, 0u64, js_arg_str(rt, args, 0u64), args[1].clone(), false)
+            }
+            return js_undef()
+        }
+        if name == "removeEventListener" {
+            if args.len() >= 2u64 {
+                js_remove_listener_handler(mut rt, 0u64, js_arg_str(rt, args, 0u64), args[1].clone())
+            }
+            return js_undef()
+        }
+    }
+    if kind == OBJ_NATIVE {
+        let nid: u32 = rt.objs[recv.obj].native_id
+        if nid == NAT_OBJECT {
+            if name == "keys" {
+                if args.len() == 0u64 || args[0].kind != V_OBJ || args[0].obj >= rt.objs.len() { return js_undef() }
+                let out: Vec<JsValue> = Vec.new()
+                for i in 0..rt.objs[args[0].obj].props.len() { out.push(js_str(rt.objs[args[0].obj].props[i].name)) }
+                return js_make_array_vals(mut rt, out)
+            }
+            if name == "values" {
+                if args.len() == 0u64 || args[0].kind != V_OBJ || args[0].obj >= rt.objs.len() { return js_undef() }
+                let out: Vec<JsValue> = Vec.new()
+                for i in 0..rt.objs[args[0].obj].props.len() { out.push(rt.objs[args[0].obj].props[i].value.clone()) }
+                return js_make_array_vals(mut rt, out)
+            }
+            if name == "assign" {
+                if args.len() == 0u64 || args[0].kind != V_OBJ || args[0].obj >= rt.objs.len() { return js_undef() }
+                let target: u64 = args[0].obj
+                for s in 1..args.len() {
+                    if args[s].kind != V_OBJ || args[s].obj >= rt.objs.len() { continue }
+                    let src: u64 = args[s].obj
+                    let n: u64 = rt.objs[src].props.len()
+                    for i in 0..n {
+                        let nv: JsValue = rt.objs[src].props[i].value.clone()
+                        let nm: str = rt.objs[src].props[i].name.clone()
+                        js_obj_prop_set(mut rt, target, nm, nv)
+                    }
+                }
+                return args[0].clone()
+            }
+        }
+        if nid == NAT_ARRAY && name == "isArray" {
+            if args.len() == 0u64 { return js_bool(false) }
+            let is_arr: bool = args[0].kind == V_OBJ && args[0].obj < rt.objs.len() && rt.objs[args[0].obj].kind == OBJ_ARRAY
+            return js_bool(is_arr)
+        }
+        if nid == NAT_STRING && name == "fromCharCode" {
+            let out = std.text.Builder.with_capacity(args.len())
+            for i in 0..args.len() {
+                let cp: i64 = js_to_num(args[i]).to_i64()
+                if cp > 0i64 && cp < 1_114_112i64 {
+                    let _ = out.push_scalar(cp.to_u32())
+                }
+            }
+            return js_str(out.finish())
+        }
+    }
+    // Plain objects and any other object: look up a stored function property.
+    let fv: JsValue = match js_obj_prop_get(rt, recv.obj, name) {
+        .Some(v) => v,
+        .None => js_undef(),
+    }
+    if fv.kind == V_OBJ {
+        return js_call_value(mut rt, mut doc, fv, args, recv)?
+    }
+    fail JsError { msg: "unknown method '${name}'" }
+}
+
+// ---- Events ----
+
+pub fn js_dispatch_event(mut rt: JsRuntime, mut doc: Document, start_node: u64, ev_name: str) -> bool {
+    if start_node >= doc.nodes.len() { return false }
+    let ev_ix: u64 = rt.events.len()
+    rt.events.push(false)
+    let ev_id: u64 = js_new_obj(mut rt, OBJ_EVENT)
+    rt.objs[ev_id].event_ix = ev_ix
+    let ev_val: JsValue = js_obj(ev_id)
+    let start_wrap: JsValue = js_dom_wrap(mut rt, doc, start_node)
+    js_obj_prop_set(mut rt, ev_id, "type", js_str(ev_name))
+    js_obj_prop_set(mut rt, ev_id, "target", start_wrap)
+    let cur: u64 = start_node
+    let steps: u64 = 0u64
+    while cur != NO_NODE && steps < 64u64 {
+        let this_val: JsValue = if cur == 0u64 { js_obj(rt.doc_obj) } else { js_dom_wrap(mut rt, doc, cur) }
+        js_obj_prop_set(mut rt, ev_id, "currentTarget", this_val.clone())
+        if cur != 0u64 && cur < doc.nodes.len() && doc.nodes[cur].tag != "#text" {
+            let attr_name: str = "on${ev_name}"
+            match dom_get_attr(doc, cur, attr_name) {
+                .Some(code) => {
+                    if code.len() > 0u64 { js_run_inline_code(mut rt, mut doc, cur, code, ev_val.clone()) }
+                }
+                .None => {}
+            }
+        }
+        let handlers: Vec<JsValue> = Vec.new()
+        for i in 0..rt.listeners.len() {
+            if rt.listeners[i].node == cur && rt.listeners[i].event == ev_name && !rt.listeners[i].inline_handler {
+                handlers.push(rt.listeners[i].handler.clone())
+            }
+        }
+        for i in 0..handlers.len() {
+            let saved: JsValue = rt.cur_this.clone()
+            rt.cur_this = this_val.clone()
+            rt.steps = 0u64
+            let call_args: Vec<JsValue> = Vec.with_capacity(1u64)
+            call_args.push(ev_val.clone())
+            let ok: bool = try {
+                let _ = js_call_value(mut rt, mut doc, handlers[i], call_args, this_val.clone())?
+                true
+            } catch {
+                e => {
+                    js_console_push(mut rt, "Uncaught ${e}")
+                    false
+                }
+            }
+            rt.cur_this = saved
+            let _ = ok
+        }
+        if cur == 0u64 { break }
+        if cur >= doc.nodes.len() { break }
+        cur = doc.nodes[cur].parent
+        steps += 1u64
+    }
+    rt.events[ev_ix]
+}
+
+pub fn js_node_has_click_handler(rt: JsRuntime, doc: Document, node: u64) -> bool {
+    if node < doc.nodes.len() && dom_has_attr(doc, node, "onclick") { return true }
+    for i in 0..rt.listeners.len() {
+        if rt.listeners[i].node == node && rt.listeners[i].event == "click" { return true }
+    }
+    false
+}

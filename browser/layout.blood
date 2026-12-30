@@ -1,0 +1,461 @@
+/// Layout from the DOM + CSS cascade into renderable text lines, images, and rules.
+namespace browser
+
+pub const PX_PT: f32 = 0.8125
+pub const CONTENT_WIDTH_PT: f32 = 972.0
+pub const MAX_LAYOUT_DEPTH: u64 = 96u64
+
+pub struct RunStyle {
+    pub color: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    pub bg: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    pub has_bg: bool = false
+    pub font_pt: f32 = 13.0
+    pub face: u8 = 0u8
+    pub underline: bool = false
+    pub strike: bool = false
+    pub href: str = ""
+    pub click_node: u64 = NO_NODE
+}
+
+pub struct RenderRun {
+    pub text: str = ""
+    pub style: RunStyle = RunStyle {}
+}
+
+pub struct RenderLine {
+    pub runs: Vec<RenderRun> = []
+    pub width_pt: f32 = 0.0
+    pub height_pt: f32 = 18.0
+}
+
+pub struct RenderImage {
+    pub src: str = ""
+    pub alt: str = ""
+    pub node: u64 = NO_NODE
+    pub w_pt: f32 = 0.0
+    pub h_pt: f32 = 0.0
+    pub align: u8 = 0u8
+    pub click_node: u64 = NO_NODE
+}
+
+pub enum RenderBlockKind {
+    Text { lines: Vec<RenderLine>, align: u8 }
+    Image { image: RenderImage }
+    Hr { color: ui.Color }
+    Spacer { height: f32 }
+}
+
+pub struct RenderBlock {
+    pub kind: RenderBlockKind
+    pub bg: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    pub has_bg: bool = false
+    pub pad_left: f32 = 0.0
+    pub pad_right: f32 = 0.0
+    pub pad_top: f32 = 0.0
+    pub pad_bottom: f32 = 0.0
+}
+
+fn run_style_same(a: RunStyle, b: RunStyle) -> bool {
+    if a.font_pt != b.font_pt || a.face != b.face { return false }
+    if a.underline != b.underline || a.strike != b.strike { return false }
+    if a.click_node != b.click_node || a.href != b.href { return false }
+    if a.has_bg != b.has_bg { return false }
+    if a.has_bg && a.bg != b.bg { return false }
+    a.color == b.color
+}
+
+priv fn append_run_text(mut runs: Vec<RenderRun>, text: str, style: RunStyle) {
+    if text.len() == 0u64 { return }
+    let n: u64 = runs.len()
+    if n > 0u64 && run_style_same(runs[n - 1u64].style, style) {
+        runs[n - 1u64].text.push(text)
+    } else {
+        runs.push(RenderRun { text: text.clone(), style: style.clone() })
+    }
+}
+
+fn run_char_width(style: RunStyle) -> f32 {
+    let factor: f32 = if style.face == ui.FACE_MONO { 0.64 } else { 0.60 }
+    style.font_pt * factor
+}
+
+struct WrapCtx {
+    pub lines: Vec<RenderLine> = []
+    pub runs: Vec<RenderRun> = []
+    pub width: f32 = 0.0
+    pub max_font: f32 = 0.0
+    pub max_w: f32 = 800.0
+    pub pending_space: bool = false
+    pub default_font: f32 = 13.0
+}
+
+priv fn wrap_flush_line(mut c: WrapCtx, force: bool) {
+    if c.runs.len() == 0u64 && !force { return }
+    let h: f32 = if c.max_font > 0.0 { c.max_font * 1.35 } else { c.default_font * 1.35 }
+    c.lines.push(RenderLine { runs: c.runs.clone(), width_pt: c.width, height_pt: h })
+    c.runs.clear()
+    c.width = 0.0
+    c.max_font = 0.0
+    c.pending_space = false
+}
+
+priv fn wrap_append_word(mut c: WrapCtx, word: str, style: RunStyle) {
+    if word.len() == 0u64 { return }
+    let cw: f32 = run_char_width(style)
+    let ww: f32 = std.text.char_count(word).to_f32() * cw
+    if c.width > 0.0 && c.width + cw + ww > c.max_w {
+        wrap_flush_line(mut c, false)
+    }
+    if c.pending_space && c.width > 0.0 {
+        append_run_text(mut c.runs, " ", style)
+        c.width += cw
+        if style.font_pt > c.max_font { c.max_font = style.font_pt }
+        c.pending_space = false
+    }
+    if ww > c.max_w {
+        let chunk = std.text.Builder.new()
+        let chunk_w: f32 = 0.0
+        for ch in word.chars() {
+            if chunk_w + cw > c.max_w && chunk_w > 0.0 {
+                append_run_text(mut c.runs, chunk.to_str(), style)
+                c.width += chunk_w
+                if style.font_pt > c.max_font { c.max_font = style.font_pt }
+                chunk.clear()
+                chunk_w = 0.0
+                wrap_flush_line(mut c, false)
+            }
+            let _ = chunk.push_scalar(ch)
+            chunk_w += cw
+        }
+        if chunk_w > 0.0 {
+            append_run_text(mut c.runs, chunk.to_str(), style)
+            c.width += chunk_w
+            if style.font_pt > c.max_font { c.max_font = style.font_pt }
+        }
+        return
+    }
+    append_run_text(mut c.runs, word, style)
+    c.width += ww
+    if style.font_pt > c.max_font { c.max_font = style.font_pt }
+}
+
+priv fn wrap_runs(runs: Vec<RenderRun>, max_w: f32, default_font: f32) -> Vec<RenderLine> {
+    let ctx = WrapCtx { max_w: if max_w < 120.0 { 120.0 } else { max_w }, default_font: default_font }
+    for ri in 0..runs.len() {
+        let style: RunStyle = runs[ri].style
+        let text: str = runs[ri].text.clone()
+        let wb = std.text.Builder.new()
+        for ch in text.chars() {
+            let is_nl: bool = ch == 10u32 || ch == 13u32
+            let is_sp: bool = ch == 32u32 || ch == 9u32 || ch == 12u32
+            if is_nl || is_sp {
+                if wb.len() > 0u64 {
+                    wrap_append_word(mut ctx, wb.to_str(), style)
+                    wb.clear()
+                }
+                if is_nl {
+                    wrap_flush_line(mut ctx, true)
+                } else {
+                    if ctx.width > 0.0 { ctx.pending_space = true }
+                }
+            } else {
+                let _ = wb.push_scalar(ch)
+            }
+        }
+        if wb.len() > 0u64 {
+            wrap_append_word(mut ctx, wb.to_str(), style)
+        }
+    }
+    wrap_flush_line(mut ctx, false)
+    ctx.lines.clone()
+}
+
+pub struct LayoutBuilder {
+    pub blocks: Vec<RenderBlock> = []
+    pub runs: Vec<RenderRun> = []
+    pub last_ws: bool = true
+    pub cur_align: u8 = 0u8
+    pub cur_bg: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    pub cur_has_bg: bool = false
+    pub cur_pad_left: f32 = 0.0
+    pub cur_pad_right: f32 = 0.0
+    pub cur_font_pt: f32 = 13.0
+}
+
+fn run_style_from(st: ComputedStyle, href: str, click: u64) -> RunStyle {
+    let face: u8 = if st.mono {
+        ui.FACE_MONO
+    } else if st.weight >= 700u16 {
+        ui.FACE_BOLD
+    } else if st.weight >= 600u16 {
+        ui.FACE_SEMIBOLD
+    } else if st.weight >= 500u16 {
+        ui.FACE_MEDIUM
+    } else {
+        ui.FACE_REGULAR
+    }
+    RunStyle {
+        color: st.color
+        bg: st.bg
+        has_bg: st.has_bg
+        font_pt: st.font_px * PX_PT
+        face: face
+        underline: st.underline
+        strike: st.strike
+        href: href.clone()
+        click_node: click
+    }
+}
+
+priv fn emit_text(mut lb: LayoutBuilder, text: str, style: RunStyle, pre: bool) {
+    if text.len() == 0u64 { return }
+    if pre {
+        append_run_text(mut lb.runs, text.clone(), style)
+        let last_b: u8 = text.byte(text.len() - 1u64)
+        lb.last_ws = last_b == 32u8 || last_b == 10u8 || last_b == 9u8 || last_b == 13u8
+        return
+    }
+    let buf = std.text.Builder.with_capacity(text.len())
+    for ch in text.chars() {
+        if ch == 32u32 || ch == 9u32 || ch == 10u32 || ch == 13u32 || ch == 12u32 {
+            if !lb.last_ws {
+                buf.push_byte(32u8)
+                lb.last_ws = true
+            }
+        } else {
+            let _ = buf.push_scalar(ch)
+            lb.last_ws = false
+        }
+    }
+    if buf.len() > 0u64 {
+        append_run_text(mut lb.runs, buf.to_str(), style)
+    }
+}
+
+priv fn flush_paragraph(mut lb: LayoutBuilder) {
+    if lb.runs.len() == 0u64 { return }
+    let max_w: f32 = CONTENT_WIDTH_PT - lb.cur_pad_left - lb.cur_pad_right
+    let lines: Vec<RenderLine> = wrap_runs(lb.runs.clone(), max_w, lb.cur_font_pt)
+    lb.runs.clear()
+    lb.last_ws = true
+    if lines.len() == 0u64 { return }
+    lb.blocks.push(RenderBlock {
+        kind: RenderBlockKind.Text { lines: lines, align: lb.cur_align }
+        bg: lb.cur_bg
+        has_bg: lb.cur_has_bg
+        pad_left: lb.cur_pad_left
+        pad_right: lb.cur_pad_right
+    })
+}
+
+priv fn push_spacer(mut lb: LayoutBuilder, height_pt: f32) {
+    if height_pt <= 0.2 { return }
+    // Collapse repeated spacers at the top or between blocks.
+    if lb.blocks.len() == 0u64 { return }
+    lb.blocks.push(RenderBlock { kind: RenderBlockKind.Spacer { height: height_pt } })
+}
+
+priv fn make_placeholder_block(mut lb: LayoutBuilder, message: str, st: ComputedStyle, href: str, click: u64) {
+    let rs: RunStyle = run_style_from(st, href, click)
+    let runs: Vec<RenderRun> = Vec.with_capacity(1u64)
+    runs.push(RenderRun { text: message.clone(), style: rs.clone() })
+    let lines: Vec<RenderLine> = Vec.with_capacity(1u64)
+    lines.push(RenderLine { runs: runs, width_pt: 0.0, height_pt: rs.font_pt * 1.35 })
+    lb.blocks.push(RenderBlock {
+        kind: RenderBlockKind.Text { lines: lines, align: lb.cur_align }
+        bg: lb.cur_bg
+        has_bg: lb.cur_has_bg
+        pad_left: lb.cur_pad_left
+        pad_right: lb.cur_pad_right
+    })
+}
+
+priv fn find_state_image(images: Vec<StateImage>, src: str) -> i64 {
+    for i in 0..images.len() {
+        if images[i].src == src { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn walk_node(mut lb: LayoutBuilder, s: State, node: u64, parent_style: ComputedStyle, cur_href: str, cur_click: u64, depth: u64) {
+    if node >= s.dom.nodes.len() || depth > MAX_LAYOUT_DEPTH { return }
+    let tag: str = s.dom.nodes[node].tag.clone()
+    if tag == "#text" {
+        let rs: RunStyle = run_style_from(parent_style, cur_href, cur_click)
+        emit_text(mut lb, s.dom.nodes[node].text.clone(), rs, parent_style.pre)
+        return
+    }
+    if tag == "#document" {
+        for i in 0..s.dom.nodes[node].children.len() {
+            walk_node(mut lb, s, s.dom.nodes[node].children[i], parent_style, cur_href, cur_click, depth + 1u64)
+        }
+        return
+    }
+    let st: ComputedStyle = compute_style(s.dom, node, s.rules, parent_style, false)
+    if st.display == 2u8 || st.hidden { return }
+    let mut_href: str = cur_href.clone()
+    let mut_click: u64 = cur_click
+    if tag == "a" {
+        let hv: str = dom_attr_str(s.dom, node, "href")
+        if hv.len() > 0u64 {
+            mut_href = hv
+            mut_click = node
+        }
+    }
+    if js_node_has_click_handler(s.js, s.dom, node) {
+        mut_click = node
+    }
+    if tag == "br" {
+        let rs: RunStyle = run_style_from(st, mut_href, mut_click)
+        append_run_text(mut lb.runs, "\n", rs)
+        lb.last_ws = true
+        return
+    }
+    let is_block: bool = st.display == 1u8 || st.display == 4u8 || tag == "img" || tag == "hr"
+    if !is_block {
+        if tag == "td" || tag == "th" {
+            emit_text(mut lb, " ", run_style_from(st, mut_href, mut_click), false)
+        }
+        if tag == "ul" || tag == "ol" {
+            // handled as block normally; defensive
+        }
+        for i in 0..s.dom.nodes[node].children.len() {
+            walk_node(mut lb, s, s.dom.nodes[node].children[i], st, mut_href, mut_click, depth + 1u64)
+        }
+        return
+    }
+    // Block-level element.
+    flush_paragraph(mut lb)
+    let old_align: u8 = lb.cur_align
+    let old_bg: ui.Color = lb.cur_bg
+    let old_has_bg: bool = lb.cur_has_bg
+    let old_pl: f32 = lb.cur_pad_left
+    let old_pr: f32 = lb.cur_pad_right
+    let old_font: f32 = lb.cur_font_pt
+    let top_extra: f32 = (st.margin_top + st.pad_top) * PX_PT
+    let bot_extra: f32 = (st.margin_bottom + st.pad_bottom) * PX_PT
+    let left_extra: f32 = (st.margin_left + st.pad_left) * PX_PT
+    let right_extra: f32 = (st.margin_right + st.pad_right) * PX_PT
+    push_spacer(mut lb, top_extra)
+    lb.cur_align = st.align
+    if st.has_bg {
+        lb.cur_bg = st.bg
+        lb.cur_has_bg = true
+    }
+    lb.cur_pad_left = old_pl + left_extra
+    lb.cur_pad_right = old_pr + right_extra
+    lb.cur_font_pt = st.font_px * PX_PT
+    if lb.cur_pad_left + lb.cur_pad_right > CONTENT_WIDTH_PT - 120.0 {
+        lb.cur_pad_left = old_pl
+        lb.cur_pad_right = old_pr
+    }
+    if tag == "hr" {
+        let hcol: ui.Color = st.color
+        lb.blocks.push(RenderBlock {
+            kind: RenderBlockKind.Hr { color: hcol }
+            bg: lb.cur_bg
+            has_bg: lb.cur_has_bg
+            pad_left: lb.cur_pad_left
+            pad_right: lb.cur_pad_right
+            pad_top: 2.0
+            pad_bottom: 2.0
+        })
+    } else if tag == "img" {
+        let src_raw: str = dom_attr_str(s.dom, node, "src")
+        let src: str = resolve_url(s.url, src_raw)
+        let alt: str = dom_attr_str(s.dom, node, "alt")
+        let ix: i64 = if src.len() > 0u64 { find_state_image(s.images, src) } else { -1i64 }
+        if src.len() == 0u64 || ix < 0i64 || s.images[ix.to_u64()].failed || s.images[ix.to_u64()].w == 0u32 {
+            let msg: str = if alt.len() > 0u64 {
+                "[image: ${alt}]"
+            } else if src_raw.len() > 0u64 {
+                "[image not loaded: ${src_raw}]"
+            } else {
+                "[image]"
+            }
+            make_placeholder_block(mut lb, msg, st, mut_href, mut_click)
+        } else {
+            let iw: f32 = s.images[ix.to_u64()].w.to_f32()
+            let ih: f32 = s.images[ix.to_u64()].h.to_f32()
+            let disp_w: f32 = iw
+            let disp_h: f32 = ih
+            let mw: f32 = if st.max_width_px > 0.0 { st.max_width_px } else { 520.0 }
+            let mh: f32 = 420.0
+            let scale_w: f32 = if st.width_px > 0.0 { st.width_px / iw } else { 1.0 }
+            let scale_h: f32 = if st.height_px > 0.0 { st.height_px / ih } else { 1.0 }
+            let fit: f32 = 1.0
+            if st.width_px > 0.0 || st.height_px > 0.0 {
+                if st.width_px > 0.0 && st.height_px > 0.0 {
+                    fit = if scale_w < scale_h { scale_w } else { scale_h }
+                } else if st.width_px > 0.0 {
+                    fit = scale_w
+                } else {
+                    fit = scale_h
+                }
+            }
+            if disp_w * fit > mw { let s2: f32 = mw / disp_w; if s2 < fit { fit = s2 } }
+            if disp_h * fit > mh { let s3: f32 = mh / disp_h; if s3 < fit { fit = s3 } }
+            let avail_pt: f32 = CONTENT_WIDTH_PT - lb.cur_pad_left - lb.cur_pad_right
+            if disp_w * fit * PX_PT > avail_pt {
+                let s4: f32 = avail_pt / (disp_w * PX_PT)
+                if s4 < fit { fit = s4 }
+            }
+            if fit < 0.01 { fit = 0.01 }
+            let w_pt: f32 = disp_w * fit * PX_PT
+            let h_pt: f32 = disp_h * fit * PX_PT
+            lb.blocks.push(RenderBlock {
+                kind: RenderBlockKind.Image { image: RenderImage {
+                    src: src
+                    alt: alt
+                    node: node
+                    w_pt: w_pt
+                    h_pt: h_pt
+                    align: lb.cur_align
+                    click_node: mut_click
+                } }
+                bg: lb.cur_bg
+                has_bg: lb.cur_has_bg
+                pad_left: lb.cur_pad_left
+                pad_right: lb.cur_pad_right
+            })
+        }
+    } else {
+        if tag == "li" {
+            let rs: RunStyle = run_style_from(st, mut_href, mut_click)
+            append_run_text(mut lb.runs, "• ", rs)
+            lb.last_ws = true
+        }
+        for i in 0..s.dom.nodes[node].children.len() {
+            walk_node(mut lb, s, s.dom.nodes[node].children[i], st, mut_href, mut_click, depth + 1u64)
+        }
+        flush_paragraph(mut lb)
+    }
+    lb.cur_align = old_align
+    lb.cur_bg = old_bg
+    lb.cur_has_bg = old_has_bg
+    lb.cur_pad_left = old_pl
+    lb.cur_pad_right = old_pr
+    lb.cur_font_pt = old_font
+    push_spacer(mut lb, bot_extra)
+}
+
+pub fn build_layout(s: State) -> Vec<RenderBlock> {
+    let lb: LayoutBuilder = LayoutBuilder {}
+    if s.dom.nodes.len() == 0u64 { return lb.blocks }
+    let root_child: u64 = if s.dom.body_id != NO_NODE && s.dom.body_id != 0u64 {
+        s.dom.body_id
+    } else if s.dom.html_id != NO_NODE && s.dom.html_id != 0u64 {
+        s.dom.html_id
+    } else {
+        0u64
+    }
+    let default_st: ComputedStyle = default_style()
+    if root_child == 0u64 {
+        for i in 0..s.dom.nodes[0u64].children.len() {
+            walk_node(mut lb, s, s.dom.nodes[0u64].children[i], default_st, "", NO_NODE, 0u64)
+        }
+    } else {
+        walk_node(mut lb, s, root_child, default_st, "", NO_NODE, 0u64)
+    }
+    lb.blocks
+}
